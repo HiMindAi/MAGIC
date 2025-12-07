@@ -1,0 +1,61 @@
+
+torch>=2.0.0
+transformers>=4.30.0
+sentence-transformers>=2.2.2
+chromadb>=0.3.0
+numpy>=1.23
+scikit-learn>=1.2
+scipy>=1.8
+pyyaml>=6.0
+jsonschema>=4.0
+nltk>=3.8
+spacy>=3.5
+triton
+scrapy>=2.8
+twisted>=22.0
+lxml>=4.9
+requests>=2.28
+beautifulsoup4>=4.12
+goose3>=3.1
+boilerpy3>=1.0
+inscriptis>=1.4
+trafilatura>=0.9
+newspaper3k>=0.2.8
+readability-lxml>=0.7.1
+youtube-transcript-api>=0.6
+PyMuPDF>=1.22.0
+playwright>=1.30
+opencv-python>=4.7
+graphviz>=0.20
+torchviz
+pyvis>=0.3.0
+pyttsx3>=2.90
+pydub>=0.25
+sentence-transformers>=2.2.2
+pyautogui>=0.9; sys_platform == "win32"
+keyboard>=0.13; sys_platform == "win32"
+mouse>=0.7.1; sys_platform == "win32"
+pygetwindow>=0.0.9; sys_platform == "win32"
+pywinauto>=0.6.8; sys_platform == "win32"
+pywin32; sys_platform == "win32"
+psutil>=5.9
+opentelemetry-api>=1.18
+torchvision>=0.15
+pygetwindow>=0.0.9
+pyautogui>=0.9.53
+pillow>=9.5
+tqdm>=4.65
+black
+flake8
+geocoder
+keyboard
+mouse
+pywinauto
+lxml_html_clean
+PyQt6
+pandas
+datasets
+ray
+boto3
+google.cloud
+soundfile

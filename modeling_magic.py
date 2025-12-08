@@ -3,6 +3,13 @@ Modeling MAGIC - Memory Augmented Generally Intelligent Cognition, By: Chance Br
 '''
 from __future__ import annotations
 import math
+import unicodedata
+import re
+import json
+import heapq
+import random
+from collections import defaultdict, Counter
+from typing import Dict, List, Tuple, Iterable, Optional
 import warnings
 from typing import Optional, Tuple, List, Sequence, Dict, Any, Callable, cast, Union
 from types import SimpleNamespace
@@ -133,6 +140,7 @@ else:
 TOKENIZER = summarizer_tokenizer
 SPACY_MODEL_PATH = "NLP/spacy/en_core_web_sm"
 SPACY_MODEL_NAME = "en_core_web_sm"
+_EPS = 1e-300
 try:
     if os.path.exists(SPACY_MODEL_PATH):
         NLP = spacy.load(SPACY_MODEL_PATH)
@@ -144,7 +152,7 @@ try:
         NLP = spacy.load(SPACY_MODEL_NAME)
 except Exception as e:
     raise RuntimeError(f"Failed to load spaCy model: {e}")
-OPEN_WINDOW: bool = True
+OPEN_WINDOW: bool = False
 def enable_open_window():
     global OPEN_WINDOW
     OPEN_WINDOW = True
@@ -7257,7 +7265,7 @@ class LearnableFilterbank(nn.Module):
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:
         if waveform.dim() == 2:
             waveform = waveform.unsqueeze(1)
-        out = self.conv(waveform)  # (B, n_mels, frames)
+        out = self.conv(waveform)
         out = F.relu(out)
         if self.use_log:
             out = torch.log1p(out)
@@ -7279,17 +7287,745 @@ class ImageAdapter(nn.Module):
         B, M, H2, W2 = feat.shape
         return feat.view(B, M, H2 * W2)
 
-class TextAdapter(nn.Module):
-    def __init__(self, text_embed_dim: int = 768, n_mels: int = 80, upsample: int = 16):
-        super().__init__()
-        self.proj = nn.Linear(text_embed_dim, n_mels)
-        self.upsample = upsample
+def logsumexp(a: List[float]) -> float:
+    if not a:
+        return float("-inf")
+    m = max(a)
+    if m == float("-inf"):
+        return float("-inf")
+    s = sum(math.exp(x - m) for x in a)
+    return m + math.log(s)
 
-    def forward(self, text_embeds: torch.Tensor) -> torch.Tensor:
-        # text_embeds: (B, L, D)
-        pooled = text_embeds.mean(dim=1)
-        base = self.proj(pooled).unsqueeze(-1)
-        return base.repeat(1, 1, self.upsample)
+class TrieNode:
+    __slots__ = ("children", "is_word", "token")
+    def __init__(self):
+        self.children: Dict[str, "TrieNode"] = {}
+        self.is_word: bool = False
+        self.token: Optional[str] = None
+
+class Trie:
+    def __init__(self):
+        self.root = TrieNode()
+    def insert(self, token: str):
+        node = self.root
+        for ch in token:
+            if ch not in node.children:
+                node.children[ch] = TrieNode()
+            node = node.children[ch]
+        node.is_word = True
+        node.token = token
+
+    def longest_match_from(self, s: str, i: int, max_len: int) -> List[Tuple[str, int]]:
+        out = []
+        node = self.root
+        L = len(s)
+        j = i
+        steps = 0
+        while j < L and steps < max_len:
+            ch = s[j]
+            if ch not in node.children:
+                break
+            node = node.children[ch]
+            j += 1
+            steps += 1
+            if node.is_word and node.token is not None:
+                out.append((node.token, j - i))
+        return out
+
+class TextAdapterAdvanced:
+    def __init__(
+        self,
+        vocab_size: int = 32000,
+        max_subword_chars: int = 32,
+        alpha: float = 1.0,
+        beta: float = 0.5,
+        byte_fallback: bool = True,
+        unk_token: str = "<unk>",
+        whitespace_marker: str = "▁",
+    ):
+        self.vocab_size = vocab_size
+        self.max_subword_chars = max_subword_chars
+        self.alpha = alpha
+        self.beta = beta
+        self.byte_fallback = byte_fallback
+        self.unk_token = unk_token
+        self.whitespace_marker = whitespace_marker
+        self.vocab: Dict[str, float] = {}
+        self.merge_freqs: Dict[str, float] = {}
+        self.trie = Trie()
+        self.max_merge_freq = 1.0
+        self._rng = random.Random(12345)
+
+    def normalize_with_map(self, text: str, apply_nfkc: bool = True) -> Tuple[str, List[int]]:
+        if apply_nfkc:
+            text = unicodedata.normalize("NFKC", text)
+        norm_chars = []
+        norm_to_orig = []
+        i = 0
+        L = len(text)
+        while i < L:
+            ch = text[i]
+            if ch.isspace():
+                norm_chars.append(" ")
+                norm_to_orig.append(i)
+                j = i + 1
+                while j < L and text[j].isspace():
+                    j += 1
+                i = j
+            else:
+                norm_chars.append(ch)
+                norm_to_orig.append(i)
+                i += 1
+        while norm_chars and norm_chars[0] == " ":
+            norm_chars.pop(0)
+            norm_to_orig.pop(0)
+        while norm_chars and norm_chars[-1] == " ":
+            norm_chars.pop()
+            norm_to_orig.pop()
+        normalized = "".join(norm_chars)
+        return normalized, norm_to_orig
+
+    def build_initial_candidates(
+        self, corpus: Iterable[str], candidate_limit: Optional[int] = None, max_len: Optional[int] = None
+    ):
+        if max_len is None:
+            max_len = min(self.max_subword_chars, 12)
+        if candidate_limit is None:
+            candidate_limit = min(self.vocab_size * 4, 200000)
+        counts = Counter()
+        for doc in corpus:
+            norm, _ = self.normalize_with_map(doc)
+            if not norm:
+                continue
+            words = norm.split(" ")
+            for w in words:
+                if not w:
+                    continue
+                marked = self.whitespace_marker + w
+                L = len(marked)
+                for i in range(L):
+                    for l in range(1, min(max_len, L - i) + 1):
+                        counts[marked[i : i + l]] += 1
+        most_common = counts.most_common(candidate_limit)
+        total = sum(cnt for _, cnt in most_common) + _EPS
+        self.vocab = {tok: max(cnt / total, _EPS) for tok, cnt in most_common}
+        for tok in list(self.vocab.keys()):
+            for ch in tok:
+                if ch not in self.vocab:
+                    self.vocab[ch] = _EPS
+        self.vocab[self.unk_token] = _EPS
+        for tok, cnt in most_common:
+            self.merge_freqs[tok] = float(cnt)
+        self.max_merge_freq = max(self.merge_freqs.values()) if self.merge_freqs else 1.0
+        self._rebuild_trie()
+
+    def _rebuild_trie(self):
+        self.trie = Trie()
+        for tok in self.vocab.keys():
+            self.trie.insert(tok)
+
+    def train_unigram_em(
+        self,
+        corpus: Iterable[str],
+        epochs: int = 10,
+        pruning_threshold: float = 1e-6,
+        min_vocab_size: Optional[int] = None,
+        verbose: bool = True,
+    ):
+        if min_vocab_size is None:
+            min_vocab_size = max(100, int(0.1 * self.vocab_size))
+        for epoch in range(1, epochs + 1):
+            expected_counts = Counter()
+            total_loglik = 0.0
+            docs_processed = 0
+            for doc in corpus:
+                norm, _ = self.normalize_with_map(doc)
+                if not norm:
+                    continue
+                pieces = [self.whitespace_marker + w for w in norm.split(" ") if w != ""]
+                s = " ".join(pieces)
+                L = len(s)
+                log_forward = [float("-inf")] * (L + 1)
+                log_forward[0] = 0.0  # log(1)
+                token_positions = [[] for _ in range(L)]
+                for i in range(L):
+                    matches = self.trie.longest_match_from(s, i, self.max_subword_chars)
+                    token_positions[i] = matches
+                for i in range(L):
+                    if log_forward[i] == float("-inf"):
+                        continue
+                    for tok, l in token_positions[i]:
+                        j = i + l
+                        p = self.vocab.get(tok, _EPS)
+                        val = log_forward[i] + math.log(p + _EPS)
+                        if log_forward[j] == float("-inf"):
+                            log_forward[j] = val
+                        else:
+                            log_forward[j] = logsumexp([log_forward[j], val])
+                logZ = log_forward[L]
+                total_loglik += logZ
+                docs_processed += 1
+                if logZ == float("-inf"):
+                    continue
+                log_backward = [float("-inf")] * (L + 1)
+                log_backward[L] = 0.0
+                for i in range(L - 1, -1, -1):
+                    vals = []
+                    for tok, l in token_positions[i]:
+                        j = i + l
+                        p = self.vocab.get(tok, _EPS)
+                        vals.append(math.log(p + _EPS) + log_backward[j])
+                    if vals:
+                        log_backward[i] = logsumexp(vals)
+                    else:
+                        log_backward[i] = float("-inf")
+                for i in range(L):
+                    if log_forward[i] == float("-inf"):
+                        continue
+                    for tok, l in token_positions[i]:
+                        j = i + l
+                        lp = math.log(self.vocab.get(tok, _EPS) + _EPS)
+                        log_marg = log_forward[i] + lp + log_backward[j] - logZ
+                        marg = math.exp(log_marg) if log_marg > -1000 else 0.0
+                        if marg > 0.0:
+                            expected_counts[tok] += marg
+            total_counts = sum(expected_counts.values()) + _EPS
+            if total_counts == 0:
+                if verbose:
+                    print(f"EM epoch {epoch}: zero total expected counts — stopping")
+                break
+            new_vocab = {}
+            for tok, cnt in expected_counts.items():
+                new_vocab[tok] = max(cnt / total_counts, _EPS)
+            new_vocab.setdefault(self.unk_token, _EPS)
+            self.vocab = new_vocab
+            if pruning_threshold is not None:
+                keep = {tok for tok, p in self.vocab.items() if p >= pruning_threshold}
+                if len(keep) < min_vocab_size:
+                    top_tokens = sorted(self.vocab.items(), key=lambda kv: -kv[1])[:min_vocab_size]
+                    keep = {tok for tok, _ in top_tokens}
+                self.vocab = {tok: p for tok, p in self.vocab.items() if tok in keep}
+            self._rebuild_trie()
+            if verbose:
+                avg_loglik = total_loglik / max(1, docs_processed)
+                print(f"EM epoch {epoch}: docs {docs_processed}, avg_loglik={avg_loglik:.4f}, vocab_size={len(self.vocab)}")
+            if len(self.vocab) > self.vocab_size:
+                top = sorted(self.vocab.items(), key=lambda kv: -kv[1])[: self.vocab_size]
+                self.vocab = {tok: p for tok, p in top}
+                self._rebuild_trie()
+                if verbose:
+                    print(f"Pruned vocab down to target {self.vocab_size}")
+        self.merge_freqs = {tok: float(p) for tok, p in self.vocab.items()}
+        self.max_merge_freq = max(self.merge_freqs.values()) if self.merge_freqs else 1.0
+
+    def tokenize_viterbi(self, text: str) -> Tuple[List[str], List[Tuple[int, int]]]:
+        norm, norm_to_orig = self.normalize_with_map(text)
+        if not norm:
+            return [], []
+        pieces = [self.whitespace_marker + w for w in norm.split(" ") if w != ""]
+        s = " ".join(pieces)
+        L = len(s)
+
+        # give explicit types so static checkers know what prev and token_positions hold
+        token_positions: List[List[Tuple[str, int]]] = [[] for _ in range(L)]
+        for i in range(L):
+            matches = self.trie.longest_match_from(s, i, self.max_subword_chars)
+            for tok, l in matches:
+                token_positions[i].append((tok, l))
+
+        def token_logscore(tok: str) -> float:
+            p = self.vocab.get(tok, _EPS)
+            unig_log = math.log(p + _EPS)
+            merge_raw = self.merge_freqs.get(tok, 0.0)
+            merge_norm = merge_raw / (self.max_merge_freq + _EPS)
+            merge_norm = max(merge_norm, _EPS)
+            merge_log = math.log(merge_norm)
+            return self.alpha * unig_log + self.beta * merge_log
+
+        # annotate prev as a list of optional (start_index, token) pairs
+        prev: List[Optional[Tuple[int, str]]] = [None] * (L + 1)
+        best_log: List[float] = [float("-inf")] * (L + 1)
+        best_log[0] = 0.0
+
+        for i in range(L):
+            if best_log[i] == float("-inf"):
+                continue
+            for tok, l in token_positions[i]:
+                j = i + l
+                sc = best_log[i] + token_logscore(tok)
+                if sc > best_log[j]:
+                    best_log[j] = sc
+                    prev[j] = (i, tok)
+            if not token_positions[i]:
+                single = s[i: i + 1]
+                tok = single if single in self.vocab else self.unk_token
+                j = i + 1
+                sc = best_log[i] + token_logscore(tok)
+                if sc > best_log[j]:
+                    best_log[j] = sc
+                    prev[j] = (i, tok)
+
+        if prev[L] is None:
+            if self.byte_fallback:
+                return self._byte_tokenize(text)
+            return [self.unk_token], [(0, len(text))]
+
+        toks: List[str] = []
+        spans_norm: List[Tuple[int, int]] = []
+        idx = L
+        while idx > 0:
+            p = prev[idx]
+            if p is None:
+                return self._byte_tokenize(text) if self.byte_fallback else ([self.unk_token], [(0, len(text))])
+            i, tok = p
+            toks.append(tok)
+            spans_norm.append((i, idx))
+            idx = i
+        toks.reverse()
+        spans_norm.reverse()
+
+        s_to_norm_idx: List[Optional[int]] = []
+        norm_char_idx = 0
+        for w in norm.split(" "):
+            if w == "":
+                continue
+            s_to_norm_idx.append(None)
+            for ch in w:
+                s_to_norm_idx.append(norm_to_orig[norm_char_idx])
+                norm_char_idx += 1
+            s_to_norm_idx.append(None)
+        if s_to_norm_idx and s_to_norm_idx[-1] is None:
+            s_to_norm_idx.pop()
+
+        spans_orig: List[Tuple[int, int]] = []
+        for a, b in spans_norm:
+            orig_indices = [s_to_norm_idx[k] for k in range(a, b) if k < len(s_to_norm_idx)]
+            orig_indices = [x for x in orig_indices if x is not None]
+            if not orig_indices:
+                spans_orig.append((0, len(text)))
+            else:
+                start = orig_indices[0]
+                end = orig_indices[-1] + 1  # end-exclusive
+                spans_orig.append((start, end))
+        return toks, spans_orig
+
+    def tokenize_beam(self, text: str, beam_width: int = 4) -> List[Tuple[List[str], float]]:
+        norm, norm_to_orig = self.normalize_with_map(text)
+        if not norm:
+            return []
+        pieces = [self.whitespace_marker + w for w in norm.split(" ") if w != ""]
+        s = " ".join(pieces)
+        L = len(s)
+        token_positions = [[] for _ in range(L)]
+        for i in range(L):
+            token_positions[i] = self.trie.longest_match_from(s, i, self.max_subword_chars)
+
+        def token_logscore(tok: str) -> float:
+            p = self.vocab.get(tok, _EPS)
+            unig_log = math.log(p + _EPS)
+            merge_raw = self.merge_freqs.get(tok, 0.0)
+            merge_norm = merge_raw / (self.max_merge_freq + _EPS)
+            merge_norm = max(merge_norm, _EPS)
+            merge_log = math.log(merge_norm)
+            return self.alpha * unig_log + self.beta * merge_log
+        beam = [(0, [], 0.0)]
+        for pos in range(L):
+            new_beam = []
+            for bpos, btoks, bscore in beam:
+                if bpos != pos:
+                    continue
+                if token_positions[pos]:
+                    for tok, l in token_positions[pos]:
+                        new_beam.append((pos + l, btoks + [tok], bscore + token_logscore(tok)))
+                else:
+                    tok = s[pos : pos + 1] if s[pos : pos + 1] in self.vocab else self.unk_token
+                    new_beam.append((pos + 1, btoks + [tok], bscore + token_logscore(tok)))
+            grouped = defaultdict(list)
+            for p, toks, sc in new_beam:
+                grouped[p].append((toks, sc))
+            beam = []
+            for p, candidates in grouped.items():
+                candidates.sort(key=lambda x: -x[1])
+                for toks, sc in candidates[:beam_width]:
+                    beam.append((p, toks, sc))
+        results = [(toks, score) for pos, toks, score in beam if pos == L]
+        results.sort(key=lambda x: -x[1])
+        return results
+
+    def sample_tokenize(self, text: str, temperature: float = 1.0, top_k: Optional[int] = None) -> Tuple[List[str], List[Tuple[int, int]]]:
+        norm, norm_to_orig = self.normalize_with_map(text)
+        if not norm:
+            return [], []
+        pieces = [self.whitespace_marker + w for w in norm.split(" ") if w != ""]
+        s = " ".join(pieces)
+        L = len(s)
+        token_positions = [[] for _ in range(L)]
+        for i in range(L):
+            token_positions[i] = self.trie.longest_match_from(s, i, self.max_subword_chars)
+        log_backward = [float("-inf")] * (L + 1)
+        log_backward[L] = 0.0
+        for i in range(L - 1, -1, -1):
+            vals = []
+            for tok, l in token_positions[i]:
+                j = i + l
+                p = self.vocab.get(tok, _EPS)
+                vals.append(math.log(p + _EPS) + log_backward[j])
+            if vals:
+                log_backward[i] = logsumexp(vals)
+            else:
+                tok = s[i : i + 1] if s[i : i + 1] in self.vocab else self.unk_token
+                j = i + 1
+                log_backward[i] = math.log(self.vocab.get(tok, _EPS) + _EPS) + log_backward[j]
+        toks = []
+        spans_norm = []
+        i = 0
+        while i < L:
+            cands = []
+            for tok, l in token_positions[i]:
+                j = i + l
+                lp = math.log(self.vocab.get(tok, _EPS) + _EPS)
+                logp = lp + log_backward[j] - log_backward[i]
+                cands.append((tok, l, logp))
+            if not cands:
+                tok = s[i : i + 1] if s[i : i + 1] in self.vocab else self.unk_token
+                toks.append(tok)
+                spans_norm.append((i, i + 1))
+                i += 1
+                continue
+            max_logp = max(lp for (_, _, lp) in cands)
+            weights = [math.exp((lp - max_logp) / max(temperature, 1e-8)) for (_, _, lp) in cands]
+            if top_k is not None and top_k < len(weights):
+                zipped = list(zip(cands, weights))
+                zipped.sort(key=lambda x: -x[1])
+                zipped = zipped[:top_k]
+                cands, weights = zip(*zipped)
+                cands = [c for c in cands]
+                weights = list(weights)
+            total_w = sum(weights)
+            r = self._rng.random() * total_w
+            upto = 0.0
+            chosen_idx = 0
+            for idx, w in enumerate(weights):
+                upto += w
+                if r <= upto:
+                    chosen_idx = idx
+                    break
+            tok, l, _ = cands[chosen_idx]
+            toks.append(tok)
+            spans_norm.append((i, i + l))
+            i += l
+        s_to_norm_idx = []
+        norm_char_idx = 0
+        for w in norm.split(" "):
+            if w == "":
+                continue
+            s_to_norm_idx.append(None)  # marker
+            for ch in w:
+                s_to_norm_idx.append(norm_to_orig[norm_char_idx])
+                norm_char_idx += 1
+            s_to_norm_idx.append(None)  # separator space
+        if s_to_norm_idx and s_to_norm_idx[-1] is None:
+            s_to_norm_idx.pop()
+        spans_orig = []
+        for a, b in spans_norm:
+            orig_indices = [s_to_norm_idx[k] for k in range(a, b) if k < len(s_to_norm_idx)]
+            orig_indices = [x for x in orig_indices if x is not None]
+            if not orig_indices:
+                spans_orig.append((0, len(text)))
+            else:
+                spans_orig.append((orig_indices[0], orig_indices[-1] + 1))
+        return toks, spans_orig
+
+    def run_bpe_merges(self, corpus: Iterable[str], target_vocab_size: Optional[int] = None, verbose: bool = True):
+        if target_vocab_size is None:
+            target_vocab_size = self.vocab_size
+        def greedy_tokenize_marked(s: str) -> List[str]:
+            i = 0
+            L = len(s)
+            out = []
+            while i < L:
+                matches = self.trie.longest_match_from(s, i, self.max_subword_chars)
+                if matches:
+                    tok, l = max(matches, key=lambda x: x[1])
+                    out.append(tok)
+                    i += l
+                else:
+                    single = s[i : i + 1]
+                    out.append(single if single in self.vocab else self.unk_token)
+                    i += 1
+            return out
+        tokenized_docs = []
+        pair_counts = Counter()
+        for doc in corpus:
+            norm, _ = self.normalize_with_map(doc)
+            if not norm:
+                continue
+            s = " ".join([self.whitespace_marker + w for w in norm.split(" ") if w != ""])
+            toks = greedy_tokenize_marked(s)
+            tokenized_docs.append(toks)
+            for a, b in zip(toks, toks[1:]):
+                pair_counts[(a, b)] += 1
+        heap = [(-cnt, a, b) for (a, b), cnt in pair_counts.items()]
+        heapq.heapify(heap)
+        merges_done = 0
+        while heap and (len(self.vocab) < target_vocab_size):
+            negcnt, a, b = heapq.heappop(heap)
+            cnt = -negcnt
+            new_tok = a + b
+            if new_tok in self.vocab:
+                continue
+            new_pair_counts = Counter()
+            updated_docs = []
+            for toks in tokenized_docs:
+                out = []
+                i = 0
+                while i < len(toks):
+                    if i + 1 < len(toks) and toks[i] == a and toks[i + 1] == b:
+                        out.append(new_tok)
+                        i += 2
+                    else:
+                        out.append(toks[i])
+                        i += 1
+                updated_docs.append(out)
+                for x, y in zip(out, out[1:]):
+                    new_pair_counts[(x, y)] += 1
+            tokenized_docs = updated_docs
+            self.vocab[new_tok] = self.vocab.get(a, _EPS) + self.vocab.get(b, _EPS)
+            self.merge_freqs[new_tok] = float(cnt)
+            self.max_merge_freq = max(self.max_merge_freq, self.merge_freqs[new_tok])
+            heap = [(-c, x, y) for (x, y), c in new_pair_counts.items()]
+            heapq.heapify(heap)
+            merges_done += 1
+            if verbose and merges_done % 50 == 0:
+                print(f"Merges done {merges_done}, vocab size {len(self.vocab)}")
+            if merges_done % 200 == 0:
+                self._rebuild_trie()
+        self._rebuild_trie()
+        if verbose:
+            print(f"BPE merges finished: merges={merges_done}, final vocab size={len(self.vocab)}")
+
+    def _byte_tokenize(self, text: str) -> Tuple[List[str], List[Tuple[int, int]]]:
+        b = text.encode("utf-8", errors="surrogatepass")
+        tokens = []
+        spans = []
+        pos = 0
+        for byte in b:
+            tok = f"<byte:{byte:02x}>"
+            tokens.append(tok)
+            spans.append((pos, pos + 1))
+            pos += 1
+        return tokens, spans
+
+    def _byte_detokenize(self, tokens: List[str]) -> str:
+        b = bytearray()
+        for tok in tokens:
+            if tok.startswith("<byte:") and tok.endswith(">"):
+                hexv = tok[len("<byte:") : -1]
+                b.append(int(hexv, 16))
+            else:
+                b.extend(tok.encode("utf-8", errors="surrogatepass"))
+        return b.decode("utf-8", errors="surrogatepass")
+
+    def detokenize(self, tokens: List[str]) -> str:
+        if tokens and all(tok.startswith("<byte:") for tok in tokens):
+            return self._byte_detokenize(tokens)
+        s = "".join(tokens)
+        s = s.replace(self.whitespace_marker, " ")
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
+
+    def save(self, path: str):
+        obj = {
+            "vocab_size": self.vocab_size,
+            "max_subword_chars": self.max_subword_chars,
+            "alpha": self.alpha,
+            "beta": self.beta,
+            "byte_fallback": self.byte_fallback,
+            "unk_token": self.unk_token,
+            "whitespace_marker": self.whitespace_marker,
+            "vocab": self.vocab,
+            "merge_freqs": self.merge_freqs,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+
+    @classmethod
+    def load(cls, path: str) -> "TextAdapterAdvanced":
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        ta = cls(
+            vocab_size=obj.get("vocab_size", 32000),
+            max_subword_chars=obj.get("max_subword_chars", 32),
+            alpha=obj.get("alpha", 1.0),
+            beta=obj.get("beta", 0.5),
+            byte_fallback=obj.get("byte_fallback", True),
+            unk_token=obj.get("unk_token", "<unk>"),
+            whitespace_marker=obj.get("whitespace_marker", "▁"),
+        )
+        ta.vocab = {k: float(v) for k, v in obj.get("vocab", {}).items()}
+        ta.merge_freqs = {k: float(v) for k, v in obj.get("merge_freqs", {}).items()}
+        ta.max_merge_freq = max(ta.merge_freqs.values()) if ta.merge_freqs else 1.0
+        ta._rebuild_trie()
+        return ta
+
+class TextAdapterAdvancedModule(nn.Module):
+    def __init__(
+        self,
+        ta: TextAdapterAdvanced,
+        text_embed_dim: int = 768,
+        n_mels: int = 80,
+        upsample: int = 16,
+        unk_token: str = "<unk>",
+        device: Optional[torch.device] = None,
+    ):
+        super().__init__()
+        self.ta = ta
+        self.text_embed_dim = text_embed_dim
+        self.n_mels = n_mels
+        self.upsample = upsample
+        self.unk_token = unk_token
+        self._rebuild_vocab_index()
+        self.token_emb = nn.Embedding(self.vocab_size, text_embed_dim)
+        self.proj = nn.Linear(text_embed_dim, n_mels)
+        if device is not None:
+            self.to(device)
+
+    def _rebuild_vocab_index(self):
+        toks = sorted(self.ta.vocab.keys())
+        if self.unk_token not in toks:
+            toks.append(self.unk_token)
+        self.token_to_id = {t: i for i, t in enumerate(toks)}
+        self.vocab_size = len(toks)
+        self.id_to_token = toks
+
+    def tokens_to_ids(self, tokens: List[str]) -> List[int]:
+        return [self.token_to_id.get(t, self.token_to_id.get(self.unk_token, 0)) for t in tokens]
+
+    def tokens_list_to_embedding(self, tokens: List[str]) -> torch.Tensor:
+        ids = torch.tensor(self.tokens_to_ids(tokens), dtype=torch.long, device=self.token_emb.weight.device)
+        if ids.numel() == 0:
+            ids = torch.tensor([self.token_to_id.get(self.unk_token, 0)], dtype=torch.long, device=self.token_emb.weight.device)
+        emb = self.token_emb(ids)  # (L, D)
+        return emb
+
+    def tokens_batch_to_mels(self, batch_tokens: List[List[str]]) -> torch.Tensor:
+        device = self.token_emb.weight.device
+        emb_list = []
+        for toks in batch_tokens:
+            emb = self.tokens_list_to_embedding(toks)  # (L, D)
+            pooled = emb.mean(dim=0)  # (D,)
+            emb_list.append(pooled)
+        B = len(emb_list)
+        D = emb_list[0].size(0)
+        stacked = torch.stack(emb_list, dim=0).to(device)  # (B, D)
+        base = self.proj(stacked).unsqueeze(-1)  # (B, n_mels, 1)
+        mel = base.repeat(1, 1, self.upsample)  # (B, n_mels, upsample)
+        return mel
+
+    def forward(self, text_input: Union[str, List[str], torch.Tensor]) -> torch.Tensor:
+        if isinstance(text_input, torch.Tensor):
+            x = text_input
+            if x.dim() == 2:
+                x = x.unsqueeze(0)  # (1, L, D)
+            if x.dim() != 3:
+                raise ValueError("Expected text tensor to have dim 2 or 3")
+            pooled = x.mean(dim=1)  # (B, D)
+            base = self.proj(pooled).unsqueeze(-1)
+            return base.repeat(1, 1, self.upsample)
+        if isinstance(text_input, str):
+            batch = [text_input]
+        elif isinstance(text_input, list):
+            batch = text_input
+        else:
+            raise TypeError("Unsupported text_input type for TextAdapterAdvancedModule")
+        batch_tokens = []
+        for s in batch:
+            toks, _spans = self.ta.tokenize_viterbi(s)
+            batch_tokens.append(toks)
+        mel = self.tokens_batch_to_mels(batch_tokens)  # (B, n_mels, upsample)
+        return mel
+
+class TextAdapter(nn.Module):
+    def __init__(
+        self,
+        text_embed_dim: int = 768,
+        n_mels: int = 80,
+        upsample: int = 16,
+        advanced_adapter: Optional[nn.Module] = None,  # instance of TextAdapterAdvancedModule (recommended)
+        char_vocab_size: int = 256,
+        char_pad_idx: int = 0,
+    ):
+        super().__init__()
+        self.text_embed_dim = text_embed_dim
+        self.n_mels = n_mels
+        self.upsample = upsample
+        self.proj = nn.Linear(text_embed_dim, n_mels)
+        self.advanced_adapter = advanced_adapter
+        self._char_embed = None
+        self._char_vocab_size = char_vocab_size
+        self._char_pad_idx = char_pad_idx
+
+    def _ensure_char_embed(self, device: torch.device):
+        if self._char_embed is None:
+            emb = nn.Embedding(self._char_vocab_size, self.text_embed_dim, padding_idx=self._char_pad_idx)
+            self._char_embed = emb
+            self.add_module("_char_embed", self._char_embed)
+        if next(self._char_embed.parameters(), None) is not None:
+            self._char_embed.to(device)
+
+    def _embed_raw_strings_with_chars(self, batch: List[str], device: torch.device) -> torch.Tensor:
+        self._ensure_char_embed(device)
+        emb_list = []
+        for s in batch:
+            b = list(s.encode("utf-8", errors="surrogatepass"))
+            if len(b) == 0:
+                b = [self._char_pad_idx]
+            ids = torch.tensor(b, dtype=torch.long, device=device)
+            ids = ids.clamp(0, self._char_vocab_size - 1)
+            e = self._char_embed(ids)    # (L, D)
+            pooled = e.mean(dim=0)       # (D,)
+            emb_list.append(pooled)
+        stacked = torch.stack(emb_list, dim=0)  # (B, D)
+        base = self.proj(stacked).unsqueeze(-1)  # (B, n_mels, 1)
+        mel = base.repeat(1, 1, self.upsample)   # (B, n_mels, upsample)
+        return mel
+
+    def forward(self, text_input: Union[torch.Tensor, str, List[str]]) -> torch.Tensor:
+        if isinstance(text_input, torch.Tensor):
+            x = text_input
+            if x.dim() == 2:
+                x = x.unsqueeze(0)  # (1, L, D)
+            if x.dim() != 3:
+                raise ValueError("TextAdapter expected tensor of dim 2 or 3 for embedded input.")
+            pooled = x.mean(dim=1)  # (B, D)
+            base = self.proj(pooled).unsqueeze(-1)  # (B, n_mels, 1)
+            return base.repeat(1, 1, self.upsample)
+        if isinstance(text_input, str):
+            batch = [text_input]
+        elif isinstance(text_input, list):
+            if not all(isinstance(x, str) for x in text_input):
+                raise TypeError("If forwarding a list to TextAdapter, all elements must be str or pass a tensor.")
+            batch = text_input
+        else:
+            raise TypeError("TextAdapter.forward accepts Tensor, str, or List[str].")
+        if self.advanced_adapter is not None:
+            target_dev = next(self.proj.parameters()).device
+            try:
+                if isinstance(self.advanced_adapter, nn.Module):
+                    self.advanced_adapter.to(target_dev)
+            except Exception:
+                pass
+            mel = self.advanced_adapter(batch)
+            if not isinstance(mel, torch.Tensor):
+                raise TypeError(f"Advanced adapter must return a torch.Tensor (B, n_mels, T). Got {type(mel)}")
+            if mel.dim() == 2:
+                mel = mel.unsqueeze(0)
+            if mel.dim() != 3:
+                raise ValueError(f"Advanced adapter returned tensor with unexpected dims: {mel.shape}")
+            return mel
+        device = next(self.proj.parameters()).device
+        mel = self._embed_raw_strings_with_chars(batch, device=device)
+        return mel
 
 class TabularAdapter(nn.Module):
     def __init__(self, in_dim: int = 64, n_mels: int = 80, seq_len: int = 64):
@@ -7654,18 +8390,97 @@ class MagicTokenizer(nn.Module):
         self.msd = MultiScaleDiscriminator()
 
     @magicwindow_log
-    def encode(self, raw: torch.Tensor, modality: str = "audio", structured_dropout_p: float = 0.0) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    def encode(self, raw: Union[torch.Tensor, str, List[str]], modality: str = "audio",
+               structured_dropout_p: float = 0.0) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """
+        Robust encode that accepts:
+          - audio: Tensor (B, L) or (L,)
+          - image: Tensor(s)
+          - text: str, list[str], or tensor/list of per-sample mels
+        Returns:
+          - emb: Tensor (B, T_seq, D) (ready for transformer)
+          - meta: dict with indices/skips/mels_shape
+        """
+
+        # helper to coerce text_adapter output into (B, n_mels, T) tensor
+        def _coerce_to_batched_mels(mels_or_list):
+            # If already a tensor: ensure shape (B, n_mels, T)
+            if isinstance(mels_or_list, torch.Tensor):
+                m = mels_or_list
+                if m.dim() == 2:
+                    # single-sample (n_mels, T) -> (1, n_mels, T)
+                    m = m.unsqueeze(0)
+                if m.dim() == 3:
+                    return m.float()
+                raise ValueError(f"Unexpected mels tensor shape: {tuple(m.shape)}")
+
+            # If list/tuple: each element should be (n_mels, T) tensor-like
+            if isinstance(mels_or_list, (list, tuple)):
+                tensors = []
+                for item in mels_or_list:
+                    if isinstance(item, torch.Tensor):
+                        t = item
+                    else:
+                        # try to coerce numpy or other array-like into tensor
+                        t = torch.as_tensor(item)
+                    # if (1, n_mels, T) -> squeeze
+                    if t.dim() == 3 and t.size(0) == 1:
+                        t = t.squeeze(0)
+                    if t.dim() != 2:
+                        raise ValueError(
+                            f"Each element returned by adapter must be shape (n_mels, T). Got {tuple(t.shape)}")
+                    tensors.append(t.float())
+
+                # pad to same time length
+                maxT = max(t.size(1) for t in tensors)
+                B = len(tensors)
+                n_mels = tensors[0].size(0)
+                batched = tensors[0].new_zeros((B, n_mels, maxT))
+                for i, t in enumerate(tensors):
+                    L = t.size(1)
+                    batched[i, :, :L] = t
+                return batched
+
+            raise TypeError(f"text_adapter returned unsupported type: {type(mels_or_list)}")
+
+        # dispatch by modality
         if modality == "audio":
             mels = self.tokenizer_filter(raw)
         elif modality == "image":
             mels = self.image_adapter(raw)
         elif modality == "text":
-            mels = self.text_adapter(raw)
+            # text_adapter may accept: single string, list[str], or token ids, and may return:
+            # - Tensor (n_mels, T) or (B, n_mels, T)
+            # - list of per-sample tensors
+            # - (less commonly) other structures
+            # Call it and then coerce the result into a batched tensor.
+            try:
+                mels_out = self.text_adapter(raw)
+            except Exception:
+                # If the adapter raises for lists, try per-sample fallback
+                if isinstance(raw, (list, tuple)):
+                    per = []
+                    for s in raw:
+                        per.append(self.text_adapter(s))
+                    mels_out = per
+                else:
+                    mels_out = self.text_adapter(raw)
+
+            mels = _coerce_to_batched_mels(mels_out)
+
         elif modality == "tabular":
             mels = self.tab_adapter(raw)
         else:
             raise ValueError("unsupported modality")
-        z, skips = self.encoder(mels)
+
+        # final sanity check: must be (B, n_mels, T)
+        if not isinstance(mels, torch.Tensor) or mels.dim() != 3:
+            raise ValueError(
+                f"encode: expected mels tensor shape (B, n_mels, T) after coercion, got {type(mels)} {getattr(mels, 'shape', None)}")
+
+        # proceed with encoder -> rvq -> transformer projection
+        z, skips = self.encoder(mels)  # encoder likely returns (B, D, T')
+        # ensure shape (B, T', D)
         z = z.permute(0, 2, 1).contiguous()
         qst, indices, qsum = self.rvq(z, structured_dropout_p=structured_dropout_p)
         emb = self.to_transformer(qst)

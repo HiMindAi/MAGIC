@@ -92,6 +92,18 @@ from transformers import (
     AutoTokenizer, AutoModel, AutoModelForSeq2SeqLM, AutoModelForQuestionAnswering,
     AutoModelForCausalLM, AutoModelForTokenClassification
 )
+import timm
+
+from skimage.feature import hog, local_binary_pattern
+from sklearn.decomposition import PCA, IncrementalPCA
+from sklearn.cluster import MiniBatchKMeans
+from sklearn.preprocessing import StandardScaler
+try:
+    import faiss
+    _FAISS_AVAILABLE = True
+except Exception:
+    faiss = None
+    _FAISS_AVAILABLE = False
 try:
     from opentelemetry import trace as otel_trace
     OTEL_AVAILABLE = True
@@ -152,6 +164,17 @@ try:
         NLP = spacy.load(SPACY_MODEL_NAME)
 except Exception as e:
     raise RuntimeError(f"Failed to load spaCy model: {e}")
+DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+BACKBONE_MODEL = 'resnetv2_50'
+PATCH_SIZE = 96
+MAX_PATCHES = 300
+NETVLAD_CLUSTERS = 64
+N_MELS = 128
+SPEC_T_GLOB = 32
+SPEC_T_LOCAL = 64
+SPEC_T_HAND = 32
+
+
 OPEN_WINDOW: bool = False
 def enable_open_window():
     global OPEN_WINDOW
@@ -7271,21 +7294,927 @@ class LearnableFilterbank(nn.Module):
             out = torch.log1p(out)
         return out
 
-class ImageAdapter(nn.Module):
-    def __init__(self, n_mels: int = 80, base: int = 64):
+def l2norm(x: np.ndarray, axis=-1, eps=1e-12):
+    denom = np.linalg.norm(x, axis=axis, keepdims=True) + eps
+    return x / denom
+
+class SEBlock(nn.Module):
+    def __init__(self, channels: int, reduction: int = 16):
+        super().__init__()
+        self.fc1 = nn.Linear(channels, max(channels // reduction, 4))
+        self.fc2 = nn.Linear(max(channels // reduction, 4), channels)
+
+    def forward(self, x):
+        B, C = x.shape[:2]
+        s = F.adaptive_avg_pool2d(x, (1,1)).view(B, C)
+        s = F.relu(self.fc1(s))
+        s = torch.sigmoid(self.fc2(s)).view(B, C, 1, 1)
+        return x * s
+
+class BackboneFeatureExtractor:
+    def __init__(self, model_name: str = BACKBONE_MODEL, device: str = DEVICE, fuse_attention: bool = True):
+        self.device = device
+        self.model_name = model_name
+        try:
+            self.model = timm.create_model(model_name, pretrained=True, features_only=True).to(device).eval()
+            self.features_only = True
+        except Exception:
+            self.model = timm.create_model(model_name, pretrained=True).to(device).eval()
+            self.features_only = False
+        try:
+            default_cfg = getattr(self.model, 'default_cfg', None)
+            if default_cfg and 'input_size' in default_cfg:
+                self.input_size = default_cfg['input_size'][1]
+            else:
+                self.input_size = 224
+        except Exception:
+            self.input_size = 224
+        self.fuse_attention = fuse_attention
+        self._fusion_module: Optional[nn.Module] = None
+        self._torch_mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(3, 1, 1).to(self.device)
+        self._torch_std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(3, 1, 1).to(self.device)
+
+    def _lazy_init_fusion(self, channel_count: int):
+        recreate = False
+        if self._fusion_module is None:
+            recreate = True
+        else:
+            try:
+                existing = self._fusion_module[1].in_channels
+                if existing != channel_count:
+                    recreate = True
+            except Exception:
+                recreate = True
+        if recreate:
+            self._fusion_module = nn.Sequential(
+                nn.AdaptiveAvgPool2d((1,1)),
+                nn.Conv2d(channel_count, max(channel_count // 8, 4), kernel_size=1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(max(channel_count // 8, 4), channel_count, kernel_size=1),
+                nn.Sigmoid()
+            ).to(self.device)
+
+    def preprocess_image(self, img_bgr: np.ndarray) -> torch.Tensor:
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        img_resized = cv2.resize(img_rgb, (self.input_size, self.input_size))
+        t = torch.from_numpy(img_resized).permute(2, 0, 1).float().to(self.device) / 255.0
+        t = (t - self._torch_mean) / self._torch_std
+        return t.unsqueeze(0)
+
+    def _fuse_feature_maps(self, feat_list: List[torch.Tensor]) -> torch.Tensor:
+        sizes = [f.shape[-2:] for f in feat_list]
+        tgt_h = max(s[0] for s in sizes)
+        tgt_w = max(s[1] for s in sizes)
+        resized = []
+        for f in feat_list:
+            if f.shape[-2:] != (tgt_h, tgt_w):
+                resized.append(F.interpolate(f, size=(tgt_h, tgt_w), mode='bilinear', align_corners=False))
+            else:
+                resized.append(f)
+        x = torch.cat(resized, dim=1)  # B x C_total x H x W
+        if self.fuse_attention:
+            self._lazy_init_fusion(x.shape[1])
+            gate = self._fusion_module(x)
+            x = x * gate
+        return x
+
+    def extract(self, img_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        t = self.preprocess_image(img_bgr)
+        with torch.no_grad():
+            if self.features_only:
+                feats = self.model(t)  # list of BxCxHxW
+                final = feats[-1]
+                to_fuse = feats[-3:] if len(feats) >= 3 else feats[-2:]
+                fused = self._fuse_feature_maps(to_fuse)
+                g = F.adaptive_avg_pool2d(final, (1,1)).squeeze().cpu().numpy()
+                mid_arr = fused.squeeze().cpu().numpy()
+                return g.reshape(-1), mid_arr
+            else:
+                out = self.model(t)
+                if isinstance(out, torch.Tensor):
+                    g = out.squeeze().cpu().numpy()
+                    mid_arr = g.reshape(1, 1, -1) if g.ndim == 1 else np.zeros((g.shape[0], 1, 1), dtype=np.float32)
+                    return g.reshape(-1), mid_arr
+                else:
+                    g = np.zeros((512,), dtype=np.float32)
+                    mid_arr = np.zeros((256,1,1), dtype=np.float32)
+                    return g, mid_arr
+
+    def patch_embed_batch(self, patches: List[np.ndarray], augment: bool = False) -> np.ndarray:
+        if len(patches) == 0:
+            return np.zeros((0, 0), dtype=np.float32)
+        batch = []
+        for p in patches:
+            p_rgb = cv2.cvtColor(cv2.resize(p, (self.input_size, self.input_size)), cv2.COLOR_BGR2RGB)
+            if augment:
+                alpha = np.random.uniform(0.95, 1.05)
+                p_rgb = np.clip(p_rgb * alpha, 0, 255).astype(np.uint8)
+            batch.append(p_rgb.transpose(2,0,1) / 255.0)
+        batch_t = torch.tensor(np.stack(batch)).float().to(self.device)
+        mean = torch.tensor([0.485,0.456,0.406]).view(1,3,1,1).to(self.device)
+        std  = torch.tensor([0.229,0.224,0.225]).view(1,3,1,1).to(self.device)
+        batch_t = (batch_t - mean) / std
+        with torch.no_grad():
+            if self.features_only:
+                feats = self.model(batch_t)  # list of B x C x H x W
+                to_fuse = feats[-3:] if len(feats) >= 3 else feats[-2:]
+                fused = self._fuse_feature_maps(to_fuse)  # B x C_total x H x W
+                pooled = F.adaptive_avg_pool2d(fused, (1,1)).squeeze(-1).squeeze(-1)  # B x C_total
+                return pooled.cpu().numpy()
+            else:
+                out = self.model(batch_t)
+                if isinstance(out, torch.Tensor) and out.ndim >= 2:
+                    pooled = F.adaptive_avg_pool2d(out, (1,1)).squeeze(-1).squeeze(-1)
+                    return pooled.cpu().numpy()
+                else:
+                    pooled = []
+                    for p in batch:
+                        pooled.append(np.mean(p, axis=(1,2)))
+                    return np.stack(pooled, axis=0).astype(np.float32)
+
+def compute_saliency_map(img_bgr: np.ndarray) -> np.ndarray:
+    try:
+        saliency = cv2.saliency.StaticSaliencySpectralResidual_create()
+        success, sal_map = saliency.computeSaliency(img_bgr)
+        if success:
+            sm = (sal_map - sal_map.min()) / (sal_map.max() - sal_map.min() + 1e-12)
+            return sm.astype(np.float32)
+    except Exception:
+        pass
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))
+    lap = (lap - lap.min()) / (lap.max() - lap.min() + 1e-12)
+    return lap.astype(np.float32)
+
+def detect_keypoints_and_crops(img_bgr: np.ndarray,
+                               method: str = 'orb',
+                               top_k: int = MAX_PATCHES,
+                               patch_size: int = PATCH_SIZE,
+                               spatial_bucket: Tuple[int,int] = (4,4),
+                               use_saliency_budget: bool = True,
+                               dense_grid: bool = False
+                              ) -> Tuple[List[np.ndarray], List[Tuple[int,int]]]:
+    H, W = img_bgr.shape[:2]
+    if dense_grid:
+        stride = max(8, patch_size // 2)
+        xs = list(range(patch_size//2, W - patch_size//2 + 1, stride))
+        ys = list(range(patch_size//2, H - patch_size//2 + 1, stride))
+        coords = [(x,y) for y in ys for x in xs]
+        if len(coords) > top_k:
+            if use_saliency_budget:
+                sal = compute_saliency_map(img_bgr)
+                vals = [sal[y,x] for (x,y) in coords]
+                idxs = np.argsort(vals)[-top_k:]
+            else:
+                idxs = np.random.choice(len(coords), top_k, replace=False)
+            coords = [coords[i] for i in idxs]
+        patches = []
+        for (x,y) in coords:
+            x1 = max(0, x - patch_size//2); y1 = max(0, y - patch_size//2)
+            x2 = min(W, x1 + patch_size); y2 = min(H, y1 + patch_size)
+            patches.append(img_bgr[y1:y2, x1:x2].copy())
+        return patches, coords
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    method = method.lower()
+    kps = []
+    if method == 'orb':
+        detector = cv2.ORB_create(nfeatures=top_k*3)
+        kps = detector.detect(gray, None)
+    elif method == 'sift':
+        try:
+            detector = cv2.SIFT_create()
+            kps = detector.detect(gray, None)
+        except Exception:
+            detector = cv2.ORB_create(nfeatures=top_k*3)
+            kps = detector.detect(gray, None)
+    elif method == 'fast':
+        detector = cv2.FastFeatureDetector_create(threshold=25, nonmaxSuppression=True)
+        kps = detector.detect(gray, None)
+    else:
+        raise ValueError("Unknown method: choose 'orb', 'sift', or 'fast'")
+    kps = sorted(kps, key=lambda k: -getattr(k, 'response', 0))[:max(4*top_k, top_k*3)]
+    buckets_x, buckets_y = spatial_bucket
+    grid = [[[] for _ in range(buckets_x)] for _ in range(buckets_y)]
+    sal = compute_saliency_map(img_bgr) if use_saliency_budget else None
+    for kp in kps:
+        x, y = int(round(kp.pt[0])), int(round(kp.pt[1]))
+        bx = min(buckets_x-1, max(0, int(x / (W / buckets_x))))
+        by = min(buckets_y-1, max(0, int(y / (H / buckets_y))))
+        score = getattr(kp, 'response', 0)
+        sscore = score * (sal[y, x] + 1e-6) if sal is not None else score
+        grid[by][bx].append((kp, sscore))
+    selected = []
+    per_cell = max(1, top_k // (buckets_x*buckets_y))
+    for by in range(buckets_y):
+        for bx in range(buckets_x):
+            cell = grid[by][bx]
+            if not cell:
+                continue
+            cell_sorted = sorted(cell, key=lambda t: -t[1])[:per_cell]
+            selected.extend([t[0] for t in cell_sorted])
+    selected = sorted(selected, key=lambda k: -getattr(k, 'response', 0))[:top_k]
+    patches = []
+    coords = []
+    for kp in selected:
+        x, y = int(round(kp.pt[0])), int(round(kp.pt[1]))
+        x1 = max(0, x - patch_size//2); y1 = max(0, y - patch_size//2)
+        x2 = min(W, x1 + patch_size); y2 = min(H, y1 + patch_size)
+        patch = img_bgr[y1:y2, x1:x2].copy()
+        if patch.size == 0:
+            continue
+        patches.append(patch)
+        coords.append((x,y))
+    return patches, coords
+
+class NetVLAD(nn.Module):
+    def __init__(self, num_clusters: int = NETVLAD_CLUSTERS, dim: int = 512, ghost_clusters: int = 0, final_pca_dim: Optional[int] = None):
+        super().__init__()
+        self.num_clusters = num_clusters
+        self.ghost_clusters = ghost_clusters
+        self.K_total = num_clusters + ghost_clusters
+        self.dim = dim
+        self.conv = nn.Conv1d(dim, self.K_total, kernel_size=1, bias=True)
+        self.clusters = nn.Parameter(torch.randn(self.K_total, dim))
+        if final_pca_dim is not None and final_pca_dim > 0:
+            self.final_proj = nn.Linear(self.num_clusters * dim, final_pca_dim, bias=False)
+        else:
+            self.final_proj = None
+        nn.init.constant_(self.conv.bias, 0.0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, N, D = x.shape
+        assert D == self.dim, f"NetVLAD input dim {D} != configured dim {self.dim}"
+        soft = self.conv(x.transpose(1,2))  # B x K_total x N
+        soft = F.softmax(soft, dim=1)
+        soft_exp = soft.unsqueeze(3)  # B x K_total x N x 1
+        x_exp = x.unsqueeze(1)        # B x 1 x N x D
+        clusters = self.clusters.unsqueeze(0).unsqueeze(2)  # 1 x K_total x 1 x D
+        resid = x_exp - clusters  # B x K_total x N x D
+        weighted = (soft_exp * resid).sum(dim=2)  # B x K_total x D
+        if self.ghost_clusters > 0:
+            weighted_main = weighted[:, :self.num_clusters, :]
+        else:
+            weighted_main = weighted
+        vlad = weighted_main.view(B, -1)  # B x (K*D)
+        vlad = torch.sign(vlad) * torch.sqrt(torch.abs(vlad) + 1e-12)
+        vlad = F.normalize(vlad, p=2, dim=1)
+        if self.final_proj is not None:
+            vlad = self.final_proj(vlad)
+            vlad = F.normalize(vlad, p=2, dim=1)
+        return vlad
+
+    def init_from_kmeans(self, kmeans: MiniBatchKMeans):
+        centers = kmeans.cluster_centers_
+        K_available, d = centers.shape
+        take_K = min(self.K_total, K_available)
+        with torch.no_grad():
+            self.clusters[:take_K].copy_(torch.tensor(centers[:take_K], dtype=torch.float32))
+            if take_K == self.K_total:
+                w = torch.tensor(centers[:take_K], dtype=torch.float32).view(take_K, d, 1)
+                if self.conv.weight.shape == w.shape:
+                    self.conv.weight.copy_(w)
+            if self.conv.bias is not None:
+                self.conv.bias.zero_()
+
+def compute_vlad_residuals(patch_embeds: Any,
+                              kmeans: MiniBatchKMeans,
+                              pca_whiten: Optional[PCA] = None,
+                              spatial_bins: Optional[List[Tuple[int,int]]] = None) -> np.ndarray:
+    if isinstance(patch_embeds, dict):
+        embeds = patch_embeds.get('embeds', np.zeros((0, 512), dtype=np.float32))
+        coords = patch_embeds.get('coords', [])
+        H = patch_embeds.get('H', None)
+        W = patch_embeds.get('W', None)
+    else:
+        embeds = np.asarray(patch_embeds)
+        coords = None
+        H = None
+        W = None
+    if embeds.size == 0:
+        D = embeds.shape[1] if embeds.ndim == 2 else 512
+        return np.zeros(kmeans.n_clusters * D, dtype=np.float32)
+    if spatial_bins is None or coords is None:
+        D = embeds.shape[1]
+        K = kmeans.n_clusters
+        assignments = kmeans.predict(embeds)
+        centers = kmeans.cluster_centers_
+        vlad = np.zeros((K, D), dtype=np.float32)
+        for k in range(K):
+            mask = (assignments == k)
+            if not np.any(mask):
+                continue
+            residuals = embeds[mask] - centers[k]
+            vlad[k, :] = residuals.sum(axis=0)
+        vlad = vlad.reshape(-1)
+        vlad = np.sign(vlad) * np.sqrt(np.abs(vlad) + 1e-12)
+        vlad = vlad / (np.linalg.norm(vlad) + 1e-12)
+        if pca_whiten is not None:
+            try:
+                vlad = pca_whiten.transform(vlad.reshape(1, -1)).reshape(-1)
+            except Exception:
+                pass
+        return vlad
+    else:
+        H = int(H or 1)
+        W = int(W or 1)
+        parts = []
+        for (nx, ny) in spatial_bins:
+            xs = np.linspace(0, W, nx+1).astype(int)
+            ys = np.linspace(0, H, ny+1).astype(int)
+            for ix in range(nx):
+                for iy in range(ny):
+                    x0, x1 = xs[ix], xs[ix+1]
+                    y0, y1 = ys[iy], ys[iy+1]
+                    mask = np.array([(x>=x0 and x < x1 and y>=y0 and y<y1) for (x,y) in coords], dtype=bool)
+                    if not np.any(mask):
+                        parts.append(np.zeros(kmeans.n_clusters * embeds.shape[1], dtype=np.float32))
+                        continue
+                    sub_vlad = compute_vlad_residuals(embeds[mask], kmeans, pca_whiten=None, spatial_bins=None)
+                    parts.append(sub_vlad)
+        v = np.concatenate(parts, axis=0)
+        v = v / (np.linalg.norm(v) + 1e-12)
+        if pca_whiten is not None:
+            try:
+                v = pca_whiten.transform(v.reshape(1, -1)).reshape(-1)
+            except Exception:
+                pass
+        return v
+
+class HandFrameNet(nn.Module):
+    def __init__(self, input_dim:int, out_dim:int=256):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(3, base, 7, stride=2, padding=3),
-            nn.GELU(),
-            nn.Conv2d(base, base*2, 5, stride=2, padding=2),
-            nn.GELU(),
-            nn.Conv2d(base*2, n_mels, 3, stride=1, padding=1),
+            nn.Linear(input_dim, max(512, input_dim//2)),
+            nn.ReLU(),
+            nn.Linear(max(512, input_dim//2), out_dim),
+            nn.ReLU()
         )
+    def forward(self, x):
+        return self.net(x)
 
-    def forward(self, img: torch.Tensor) -> torch.Tensor:
-        feat = self.net(img)  # (B, n_mels, H', W')
-        B, M, H2, W2 = feat.shape
-        return feat.view(B, M, H2 * W2)
+
+# noinspection PyDefaultArgument
+def handcrafted_multi_scale_frames(img_bgr: np.ndarray, scales: List[float] = [1.0, 0.75, 0.5], use_clahe: bool=True,
+                                     use_glcm: bool=False, transform_net: Optional[HandFrameNet]=None) -> List[np.ndarray]:
+    frames = []
+    for s in scales:
+        h, w = img_bgr.shape[:2]
+        neww, newh = max(32, int(w*s)), max(32, int(h*s))
+        small = cv2.resize(img_bgr, (neww, newh))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        if use_clahe:
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+            gray_proc = clahe.apply(gray)
+        else:
+            gray_proc = gray
+        hog_feat = hog(gray_proc, pixels_per_cell=(16,16), cells_per_block=(2,2), feature_vector=True)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h_hist = cv2.calcHist([hsv], [0], None, [32], [0,180]).flatten()
+        s_hist = cv2.calcHist([hsv], [1], None, [32], [0,256]).flatten()
+        v_hist = cv2.calcHist([hsv], [2], None, [32], [0,256]).flatten()
+        color_hist = np.concatenate([h_hist, s_hist, v_hist])
+        color_hist = color_hist / (color_hist.sum() + 1e-12) if color_hist.sum() > 0 else np.zeros_like(color_hist)
+        lbp = local_binary_pattern(gray_proc, P=8, R=1, method='uniform')
+        lbp_hist, _ = np.histogram(lbp.ravel(), bins=np.arange(0, 10), range=(0, 9))
+        lbp_hist = lbp_hist.astype(np.float32) / (lbp_hist.sum() + 1e-12) if lbp_hist.sum() > 0 else np.zeros_like(lbp_hist, dtype=np.float32)
+        gabor_responses = []
+        for theta in [0, np.pi/4, np.pi/2, 3*np.pi/4]:
+            kern = cv2.getGaborKernel((21,21), sigma=5.0, theta=theta, lambd=10.0, gamma=0.5, psi=0, ktype=cv2.CV_32F)
+            filt = cv2.filter2D(gray_proc, cv2.CV_32F, kern)
+            gabor_responses.append(np.mean(np.abs(filt)))
+        gabor_feat = np.array(gabor_responses, dtype=np.float32)
+        extra = np.zeros(2, dtype=np.float32)
+        frame_vec = np.concatenate([hog_feat.astype(np.float32), color_hist.astype(np.float32),
+                                    lbp_hist.astype(np.float32), gabor_feat.astype(np.float32), extra])
+        if transform_net is not None:
+            with torch.no_grad():
+                tv = torch.tensor(frame_vec).float().unsqueeze(0).to(DEVICE)
+                out = transform_net(tv).squeeze(0).cpu().numpy()
+            frames.append(out)
+        else:
+            frames.append(frame_vec)
+    return frames
+
+def spec_augment(spec: np.ndarray, time_mask: int=10, freq_mask: int=8, num_time_masks=1, num_freq_masks=1):
+    spec = spec.copy()
+    n_mels, T = spec.shape
+    for _ in range(num_freq_masks):
+        f = np.random.randint(0, freq_mask + 1)
+        if f == 0 or n_mels - f <= 0:
+            continue
+        f0 = np.random.randint(0, n_mels - f + 1)
+        spec[f0:f0+f, :] = 0
+    for _ in range(num_time_masks):
+        t = np.random.randint(0, time_mask + 1)
+        if t == 0 or T - t <= 0:
+            continue
+        t0 = np.random.randint(0, T - t + 1)
+        spec[:, t0:t0+t] = 0
+    return spec
+
+class LearnedMelProj(nn.Module):
+    def __init__(self, input_dim:int, n_mels:int=N_MELS):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, max(256, input_dim//2)),
+            nn.ReLU(),
+            nn.Linear(max(256, input_dim//2), n_mels)
+        ).to(DEVICE)
+
+    def forward(self, x):
+        return self.net(x)
+
+def project_frames_to_melspec(frames: List[np.ndarray],
+                              pca_model: Optional[PCA],
+                              n_mels: int = N_MELS,
+                              T_target: Optional[int] = None,
+                              per_bin_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+                              learned_proj: Optional[LearnedMelProj] = None,
+                              specaugment: bool = False
+                             ) -> np.ndarray:
+    if len(frames) == 0:
+        T_target_actual = T_target or 1
+        return np.zeros((n_mels, T_target_actual), dtype=np.float32)
+    X = np.vstack(frames)  # T_stream x D
+    if learned_proj is not None:
+        with torch.no_grad():
+            t = torch.tensor(X).float().to(DEVICE)
+            out = learned_proj(t).cpu().numpy()  # T_stream x n_mels
+        spec = out.T
+    else:
+        if pca_model is not None:
+            reduced = pca_model.transform(X)
+            pca_dim = reduced.shape[1]
+            if pca_dim < n_mels:
+                pad = np.zeros((reduced.shape[0], n_mels - pca_dim), dtype=reduced.dtype)
+                reduced = np.concatenate([reduced, pad], axis=1)
+            elif pca_dim > n_mels:
+                reduced = reduced[:, :n_mels]
+            spec = reduced.T
+        else:
+            spec = X.T
+            if spec.shape[0] != n_mels:
+                spec = np.array([np.interp(np.linspace(0, spec.shape[0]-1, n_mels), np.arange(spec.shape[0]), spec[i%spec.shape[0]]) for i in range(n_mels)])
+    if T_target is not None and spec.shape[1] != T_target:
+        src_T = spec.shape[1]
+        idx = np.linspace(0, src_T - 1, T_target)
+        spec = np.array([np.interp(idx, np.arange(src_T), spec[i]) for i in range(n_mels)])
+    spec = spec.astype(np.float32)
+    spec = spec - spec.min()
+    spec = spec + 1e-9
+    spec_db = 20.0 * np.log10(spec)
+    if per_bin_stats is not None:
+        mean_per_bin, std_per_bin = per_bin_stats
+        spec_db = (spec_db - mean_per_bin[:, None]) / (std_per_bin[:, None] + 1e-12)
+    else:
+        denom = spec_db.std() + 1e-12
+        spec_db = (spec_db - spec_db.mean()) / denom
+    if specaugment:
+        spec_db = spec_augment(spec_db)
+    return spec_db.astype(np.float32)
+
+def sinusoidal_position_encoding(length: int, dim: int) -> np.ndarray:
+    pos = np.arange(length)[:, None]
+    i = np.arange(dim)[None, :]
+    angle_rates = 1 / np.power(10000, (2 * (i//2)) / np.float32(dim))
+    angle_rads = pos * angle_rates
+    s = np.zeros((length, dim), dtype=np.float32)
+    s[:, 0::2] = np.sin(angle_rads[:, 0::2])
+    s[:, 1::2] = np.cos(angle_rads[:, 1::2])
+    return s.T
+
+def assemble_spectrogram_with_tags(stream_specs: List[np.ndarray],
+                                      add_tag: bool = True,
+                                      one_hot_stream_channels: bool = True,
+                                      interleave: bool = False,
+                                      add_pos_encoding: bool = True
+                                     ) -> np.ndarray:
+    if not stream_specs:
+        return np.zeros((1, N_MELS, SPEC_T_GLOB + SPEC_T_LOCAL + SPEC_T_HAND), dtype=np.float32)
+    if interleave and len(stream_specs) > 1:
+        lengths = [s.shape[1] for s in stream_specs]
+        maxlen = max(lengths)
+        interleaved_cols = []
+        stream_ids = []
+        for t in range(maxlen):
+            for i, s in enumerate(stream_specs):
+                if t < s.shape[1]:
+                    interleaved_cols.append(s[:, t:t+1])
+                    stream_ids.append(i)
+        spec = np.concatenate(interleaved_cols, axis=1)
+        if one_hot_stream_channels:
+            C = 1 + len(stream_specs)
+            out = np.zeros((C, spec.shape[0], spec.shape[1]), dtype=np.float32)
+            out[0] = spec
+            for idx, sid in enumerate(stream_ids):
+                out[1 + sid, :, idx] = 1.0
+        else:
+            out = np.zeros((1, spec.shape[0], spec.shape[1]), dtype=np.float32)
+            out[0] = spec
+    else:
+        spec = np.concatenate(stream_specs, axis=1)
+        if one_hot_stream_channels:
+            C = 1 + len(stream_specs)
+            out = np.zeros((C, spec.shape[0], spec.shape[1]), dtype=np.float32)
+            out[0] = spec
+            cum = 0
+            for i, s in enumerate(stream_specs):
+                tlen = s.shape[1]
+                out[1 + i, :, cum:cum+tlen] = 1.0
+                cum += tlen
+        else:
+            out = spec[None, :, :]
+    if add_pos_encoding:
+        T = out.shape[2]
+        pos_dim = min(64, out.shape[1])
+        pe = sinusoidal_position_encoding(T, pos_dim)  # pos_dim x T
+        pe_channel = np.tile(pe.mean(axis=0, keepdims=True), (out.shape[1], 1))
+        out = np.concatenate([out, pe_channel[None, :, :]], axis=0)
+    return out.astype(np.float32)
+
+class SpecResNetLite(nn.Module):
+    def __init__(self, in_channels: int = 1, n_mels: int = N_MELS, emb_dim: int = 512):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        self.bn1 = nn.BatchNorm2d(64)
+        self.relu = nn.ReLU(inplace=True)
+        self.se1 = SEBlock(64)
+        self.layer1 = nn.Sequential(
+            nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+            SEBlock(128)
+        )
+        self.layer2 = nn.Sequential(
+            nn.Conv2d(128, 256, kernel_size=3, padding=2, dilation=2, bias=False),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1,1)),
+            SEBlock(256)
+        )
+        self.fc = nn.Linear(256, emb_dim)
+
+    def forward(self, x):
+        x = self.relu(self.bn1(self.conv1(x)))
+        x = self.se1(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = x.flatten(1)
+        x = self.fc(x)
+        x = F.normalize(x, p=2, dim=1)
+        return x
+
+def split_vector_into_frames(vec: np.ndarray, num_frames: int, overlap: float = 0.0, pca_per_chunk: Optional[PCA] = None) -> List[np.ndarray]:
+    if vec is None or vec.size == 0:
+        return [np.zeros(1, dtype=np.float32) for _ in range(num_frames)]
+    D = vec.shape[0]
+    if D < num_frames:
+        out = []
+        for i in range(num_frames):
+            idx = int(round(i * D / num_frames))
+            out.append(np.array([vec[idx]], dtype=np.float32))
+        return out
+    win = int(np.ceil(D / (num_frames - (num_frames - 1)*overlap)))
+    hop = int(np.ceil(win * (1 - overlap))) if overlap < 1.0 else max(1, win)
+    frames = []
+    start = 0
+    for i in range(num_frames):
+        end = min(D, start + win)
+        if end <= start:
+            chunk = vec[start:start+1]
+        else:
+            chunk = vec[start:end]
+        if pca_per_chunk is not None:
+            try:
+                chunk_proj = pca_per_chunk.transform(chunk.reshape(1, -1)).reshape(-1)
+            except Exception:
+                chunk_proj = np.mean(chunk, axis=0).astype(np.float32)
+            frames.append(chunk_proj)
+        else:
+            frames.append(np.mean(chunk, axis=0).astype(np.float32))
+        start += hop
+        if start >= D:
+            start = max(0, D - win)
+    return frames
+
+
+# noinspection PyTypeChecker
+def fit_pca_on_vectors(vectors: np.ndarray, n_components: int, whiten: bool = True, incremental: bool = False) -> PCA:
+    if incremental:
+        ipca = IncrementalPCA(n_components=n_components)
+        ipca.fit(vectors)
+        return ipca
+    else:
+        pca = PCA(n_components=n_components, whiten=whiten, random_state=0)
+        pca.fit(vectors)
+        return pca
+
+def fit_kmeans_on_patches(all_patch_embeds: np.ndarray, n_clusters: int = 256, use_faiss: bool = False) -> MiniBatchKMeans:
+    if use_faiss and _FAISS_AVAILABLE:
+        d = all_patch_embeds.shape[1]
+        km = faiss.Kmeans(d, n_clusters, niter=20, verbose=False)
+        km.train(all_patch_embeds.astype(np.float32))
+        centers = faiss.vector_to_array(km.centroids).reshape(n_clusters, d)
+        mbk = MiniBatchKMeans(n_clusters=n_clusters, random_state=0)
+        mbk.cluster_centers_ = centers
+        mbk.n_clusters = n_clusters
+        return mbk
+    else:
+        mbk = MiniBatchKMeans(n_clusters=n_clusters, batch_size=4096, random_state=0)
+        mbk.fit(all_patch_embeds)
+        return mbk
+
+def build_faiss_hnsw(embs: np.ndarray, efConstruction: int = 200, M: int = 32):
+    if not _FAISS_AVAILABLE:
+        raise RuntimeError("FAISS is not available in this environment.")
+    d = embs.shape[1]
+    index = faiss.IndexHNSWFlat(d, M)
+    index.hnsw.efConstruction = efConstruction
+    index.add(embs.astype(np.float32))
+    return index
+
+class HybridMelPipeline:
+    def __init__(self,
+                 backbone_extractor: BackboneFeatureExtractor,
+                 netvlad: Optional[NetVLAD] = None,
+                 kmeans: Optional[MiniBatchKMeans] = None,
+                 pca_models: Optional[Dict[str, PCA]] = None,
+                 per_bin_stats: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None,
+                 n_mels: int = N_MELS,
+                 hand_transform_net: Optional[HandFrameNet] = None,
+                 learned_proj_models: Optional[Dict[str, LearnedMelProj]] = None):
+        self.backbone = backbone_extractor
+        self.netvlad = netvlad
+        self.kmeans = kmeans
+        self.pca_models = pca_models or {}
+        self.per_bin_stats = per_bin_stats or {}
+        self.n_mels = n_mels
+        in_channels = 1 + 3 + 1
+        self.spec_net = SpecResNetLite(in_channels=in_channels, n_mels=n_mels).to(DEVICE).eval()
+        self.hand_transform_net = hand_transform_net
+        self.learned_proj_models = learned_proj_models or {}
+        self.cache: Dict[str, np.ndarray] = {}
+        self.stream_gate = nn.Sequential(nn.Linear(3, 16), nn.ReLU(), nn.Linear(16, 3), nn.Sigmoid()).to(DEVICE).eval()
+
+    def _compute_stream_quality_scores(self, spec_list: List[np.ndarray]) -> np.ndarray:
+        scores = []
+        for s in spec_list:
+            energy = float(np.mean(np.abs(s)))
+            var = float(np.var(s))
+            sparsity = float(np.mean(s == 0))
+            scores.append([energy, var, sparsity])
+        arr = np.array(scores, dtype=np.float32)
+        mean_stats = arr.mean(axis=0)  # shape (3,)
+        with torch.no_grad():
+            t = torch.tensor(mean_stats).float().unsqueeze(0).to(DEVICE)
+            w = self.stream_gate(t).squeeze(0).cpu().numpy()
+        return w  # len 3
+    def extract_for_image(self, img_bgr: np.ndarray, kp_method: str = 'orb', use_cache: bool=True, tta: bool = False) -> np.ndarray:
+        key = None
+        if use_cache:
+            key = str(hash(img_bgr.data.tobytes()))
+            if key in self.cache:
+                return self.cache[key]
+        imgs = [img_bgr]
+        if tta:
+            imgs.append(cv2.flip(img_bgr, 1))
+        emb_list = []
+        for im in imgs:
+            global_vec, mid_map = self.backbone.extract(im)
+            patches, coords = detect_keypoints_and_crops(im, method=kp_method, top_k=MAX_PATCHES, patch_size=PATCH_SIZE)
+            patch_embeds = self.backbone.patch_embed_batch(patches, augment=False)
+            coords_pixels = coords
+            if self.netvlad is not None and patch_embeds.shape[0] > 0:
+                p_emb_t = torch.tensor(patch_embeds[None, :]).float().to(DEVICE)
+                with torch.no_grad():
+                    vlad_t = self.netvlad(p_emb_t)
+                local_vec = vlad_t.cpu().numpy().reshape(-1)
+            else:
+                if (self.kmeans is not None) and (patch_embeds.shape[0] > 0):
+                    local_vec = compute_vlad_residuals({'embeds': patch_embeds, 'coords': coords_pixels, 'H': im.shape[0], 'W': im.shape[1]},
+                                                         self.kmeans, pca_whiten=self.pca_models.get('local_pca'), spatial_bins=[(1,1),(2,2)])
+                else:
+                    local_vec = patch_embeds.mean(axis=0) if patch_embeds.shape[0] > 0 else np.zeros(512, dtype=np.float32)
+            hand_frames = handcrafted_multi_scale_frames(im, transform_net=self.hand_transform_net)
+            gvec_frames = split_vector_into_frames(global_vec, num_frames=SPEC_T_GLOB, overlap=0.1)
+            spec_g = project_frames_to_melspec(gvec_frames, self.pca_models.get('gcnn'), n_mels=self.n_mels, T_target=SPEC_T_GLOB,
+                                                  per_bin_stats=self.per_bin_stats.get('gcnn'), learned_proj=self.learned_proj_models.get('gcnn'))
+            local_frames = split_vector_into_frames(local_vec, num_frames=SPEC_T_LOCAL, overlap=0.2)
+            spec_local = project_frames_to_melspec(local_frames, self.pca_models.get('local'), n_mels=self.n_mels, T_target=SPEC_T_LOCAL,
+                                                      per_bin_stats=self.per_bin_stats.get('local'), learned_proj=self.learned_proj_models.get('local'))
+            spec_hand = project_frames_to_melspec(hand_frames, self.pca_models.get('hand'), n_mels=self.n_mels, T_target=SPEC_T_HAND,
+                                                      per_bin_stats=self.per_bin_stats.get('hand'), learned_proj=self.learned_proj_models.get('hand'),
+                                                      specaugment=False)
+            stacked = assemble_spectrogram_with_tags([spec_g, spec_local, spec_hand], add_tag=True, one_hot_stream_channels=True, interleave=False, add_pos_encoding=True)
+            stream_scores = self._compute_stream_quality_scores([spec_g, spec_local, spec_hand])
+            stacked_mod = stacked.copy()
+            num_streams = 3
+            for i in range(num_streams):
+                if 1 + i < stacked_mod.shape[0]:
+                    stacked_mod[1 + i] = stacked_mod[1 + i] * float(stream_scores[i])
+            c_in = stacked_mod.shape[0]
+            if self.spec_net.conv1.in_channels != c_in:
+                emb_dim = self.spec_net.fc.out_features if hasattr(self.spec_net.fc, 'out_features') else 512
+                self.spec_net = SpecResNetLite(in_channels=c_in, n_mels=self.n_mels, emb_dim=emb_dim).to(DEVICE).eval()
+            t = torch.tensor(stacked_mod).unsqueeze(0).float().to(DEVICE)
+            with torch.no_grad():
+                emb = self.spec_net(t).cpu().numpy().reshape(-1)
+            emb_list.append(emb)
+        if len(emb_list) > 1:
+            emb_all = np.mean(np.stack(emb_list), axis=0)
+        else:
+            emb_all = emb_list[0]
+        emb_all = emb_all / (np.linalg.norm(emb_all) + 1e-12)
+        if use_cache and key is not None:
+            self.cache[key] = emb_all
+        return emb_all
+
+class ImageAdapter(nn.Module):
+    def __init__(self,
+                 backbone_extractor: BackboneFeatureExtractor,
+                 netvlad: Optional[NetVLAD] = None,
+                 kmeans: Optional[MiniBatchKMeans] = None,
+                 pca_models: Optional[Dict[str, PCA]] = None,
+                 per_bin_stats: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None,
+                 n_mels: int = N_MELS,
+                 hand_transform_net: Optional[HandFrameNet] = None,
+                 learned_proj_models: Optional[Dict[str, Any]] = None,
+                 max_patches: int = MAX_PATCHES,
+                 differentiable_backbone: bool = False,
+                 device: Union[str, torch.device] = DEVICE):
+        super().__init__()
+        self.device = torch.device(device)
+        self.backbone_extractor = backbone_extractor
+        self.backbone_model = getattr(backbone_extractor, 'model', None)
+        self.features_only = getattr(backbone_extractor, 'features_only', False)
+        self.differentiable_backbone = differentiable_backbone and isinstance(self.backbone_model, nn.Module) and self.features_only
+        self._netvlad = netvlad
+        if self._netvlad is not None:
+            self.register_module("netvlad", self._netvlad)
+        self.kmeans = kmeans
+        self.pca_models = pca_models or {}
+        self.per_bin_stats = per_bin_stats or {}
+        self.n_mels = n_mels
+        self.hand_transform_net = hand_transform_net
+        if self.hand_transform_net is not None:
+            self.register_module("hand_transform_net", self.hand_transform_net)
+        self.learned_proj_models = learned_proj_models or {}
+        for k, m in list(self.learned_proj_models.items()):
+            if isinstance(m, nn.Module):
+                self.register_module(f"learned_proj_{k}", m)
+        self.max_patches = max_patches
+        self.stream_gate = nn.Sequential(nn.Linear(3, 16), nn.ReLU(), nn.Linear(16, 3), nn.Sigmoid()).to(self.device)
+        self.register_module("stream_gate", self.stream_gate)
+        in_ch = 1 + 3 + 1
+        self.spec_net = SpecResNetLite(in_channels=in_ch, n_mels=self.n_mels).to(self.device)
+        self.register_module("spec_net", self.spec_net)
+        if (self.kmeans is not None) and (self._netvlad is not None):
+            try:
+                self._netvlad.init_from_kmeans(self.kmeans)
+            except Exception:
+                pass
+
+    def _ensure_netvlad(self, mid_dim: int):
+        if self._netvlad is None:
+            ghost = globals().get('GHOST_CLUSTER_COUNT', 0)
+            self._netvlad = NetVLAD(num_clusters=NETVLAD_CLUSTERS, dim=mid_dim, ghost_clusters=ghost)
+            self.register_module("netvlad", self._netvlad)
+        else:
+            if getattr(self._netvlad, 'dim', None) != mid_dim:
+                ghost = globals().get('GHOST_CLUSTER_COUNT', 0)
+                self._netvlad = NetVLAD(num_clusters=self._netvlad.num_clusters, dim=mid_dim, ghost_clusters=ghost)
+                self._modules.pop('netvlad', None)
+                self.register_module("netvlad", self._netvlad)
+
+    def _coords_to_grid(self, coords: List[Tuple[int,int]], img_size: Tuple[int,int]):
+        if len(coords) == 0:
+            return None
+        H, W = img_size
+        xs = [(float(x)/(W - 1))*2.0 - 1.0 for (x,y) in coords]  # normalized -1..1
+        ys = [(float(y)/(H - 1))*2.0 - 1.0 for (x,y) in coords]
+        grid = torch.tensor(list(zip(xs, ys)), dtype=torch.float32, device=self.device).view(1, len(coords), 1, 2)
+        return grid  # shape (1, N, 1, 2)
+
+    def _sample_midmap(self, mid_map_t: torch.Tensor, coords: List[Tuple[int,int]], img_size: Tuple[int,int]) -> np.ndarray:
+        if mid_map_t is None or len(coords) == 0:
+            return np.zeros((0, mid_map_t.shape[1] if mid_map_t is not None else 512), dtype=np.float32)
+        if mid_map_t.dim() == 3:
+            fm = mid_map_t.unsqueeze(0)  # 1 x C x Hf x Wf
+        else:
+            fm = mid_map_t
+        grid = self._coords_to_grid(coords, img_size)  # 1 x N x 1 x 2
+        if grid is None:
+            return np.zeros((0, fm.shape[1]), dtype=np.float32)
+        sampled = F.grid_sample(fm, grid, mode='bilinear', padding_mode='border', align_corners=True)  # 1 x C x N x 1
+        sampled = sampled.squeeze(-1).squeeze(0).permute(1,0).contiguous()  # N x C
+        return sampled.detach().cpu().numpy()
+
+    def _compute_stream_scores(self, spec_list: List[np.ndarray]) -> np.ndarray:
+        scores = []
+        for s in spec_list:
+            energy = float(np.mean(np.abs(s)))
+            var = float(np.var(s))
+            sparsity = float(np.mean(s == 0))
+            scores.append([energy, var, sparsity])
+        arr = np.array(scores, dtype=np.float32)
+        mean_stats = arr.mean(axis=0)
+        with torch.no_grad():
+            t = torch.tensor(mean_stats).float().unsqueeze(0).to(self.device)
+            w = self.stream_gate(t).squeeze(0).cpu().numpy()
+        return w
+
+    def _backbone_forward_tensor(self, img_bgr: np.ndarray):
+        if not self.differentiable_backbone:
+            return None, None
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        img_resized = cv2.resize(img_rgb, (self.backbone_extractor.input_size, self.backbone_extractor.input_size))
+        t = torch.from_numpy(img_resized).permute(2,0,1).float().to(self.device) / 255.0
+        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=self.device).view(3,1,1)
+        std  = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=self.device).view(3,1,1)
+        t = (t - mean) / std
+        t = t.unsqueeze(0)
+        feats = self.backbone_model(t)
+        if isinstance(feats, (list, tuple)):
+            final = feats[-1]
+            to_fuse = feats[-3:] if len(feats) >= 3 else feats[-2:]
+            fused = self.backbone_extractor._fuse_feature_maps(to_fuse)
+            g = F.adaptive_avg_pool2d(final, (1,1)).squeeze(-1).squeeze(-1)  # B x C
+            return g.squeeze(0), fused.squeeze(0)
+        return None, None
+
+    def forward(self, batch_images: List[np.ndarray], kp_method: str = 'orb', use_cache: bool = True, tta: bool = False, return_embedding: bool = True) -> torch.Tensor:
+        outputs_emb = []
+        outputs_spec = []
+        for img in batch_images:
+            if self.differentiable_backbone:
+                global_vec_t, mid_map_t = self._backbone_forward_tensor(img)
+                if global_vec_t is None:
+                    global_vec, mid_map_np = self.backbone_extractor.extract(img)
+                    mid_map_t = torch.tensor(mid_map_np, dtype=torch.float32, device=self.device)
+                    global_vec_t = torch.tensor(global_vec, dtype=torch.float32, device=self.device)
+            else:
+                global_vec, mid_map_np = self.backbone_extractor.extract(img)
+                mid_map_t = torch.tensor(mid_map_np, dtype=torch.float32, device=self.device)
+                global_vec_t = torch.tensor(global_vec, dtype=torch.float32, device=self.device)
+            patches, coords = detect_keypoints_and_crops(img, method=kp_method, top_k=self.max_patches, patch_size=PATCH_SIZE)
+            if len(coords) == 0:
+                H, W = img.shape[:2]
+                stride = max(8, PATCH_SIZE // 2)
+                xs = list(range(PATCH_SIZE//2, W - PATCH_SIZE//2 + 1, stride))
+                ys = list(range(PATCH_SIZE//2, H - PATCH_SIZE//2 + 1, stride))
+                coords = [(x,y) for y in ys for x in xs][:self.max_patches]
+            mid_dim = mid_map_t.shape[0] if mid_map_t.dim() == 3 else mid_map_t.shape[1]
+            self._ensure_netvlad(mid_dim)
+            self._netvlad.to(self.device)
+            sampled_feats = self._sample_midmap(mid_map_t, coords, img_size=(img.shape[0], img.shape[1]))  # numpy (N, D)
+            if sampled_feats.size == 0:
+                sampled_feats = np.zeros((1, mid_dim), dtype=np.float32)
+            p_emb_t = torch.tensor(sampled_feats[None, :, :], dtype=torch.float32, device=self.device)  # 1 x N x D
+            vlad_t = self._netvlad(p_emb_t)  # 1 x K*D
+            local_vec = vlad_t.squeeze(0).detach().cpu().numpy()
+            hand_frames = handcrafted_multi_scale_frames(img, transform_net=self.hand_transform_net)
+            gvec_frames = split_vector_into_frames(global_vec_t.detach().cpu().numpy(), num_frames=SPEC_T_GLOB, overlap=0.1)
+            spec_g = project_frames_to_melspec(gvec_frames, self.pca_models.get('gcnn'), n_mels=self.n_mels, T_target=SPEC_T_GLOB,
+                                                  per_bin_stats=self.per_bin_stats.get('gcnn'), learned_proj=self.learned_proj_models.get('gcnn'), specaugment=False)
+            local_frames = split_vector_into_frames(local_vec, num_frames=SPEC_T_LOCAL, overlap=0.2)
+            spec_local = project_frames_to_melspec(local_frames, self.pca_models.get('local'), n_mels=self.n_mels, T_target=SPEC_T_LOCAL,
+                                                      per_bin_stats=self.per_bin_stats.get('local'), learned_proj=self.learned_proj_models.get('local'), specaugment=False)
+            spec_hand = project_frames_to_melspec(hand_frames, self.pca_models.get('hand'), n_mels=self.n_mels, T_target=SPEC_T_HAND,
+                                                      per_bin_stats=self.per_bin_stats.get('hand'), learned_proj=self.learned_proj_models.get('hand'), specaugment=False)
+            stacked = assemble_spectrogram_with_tags([spec_g, spec_local, spec_hand], add_tag=True, one_hot_stream_channels=True, interleave=False, add_pos_encoding=True)
+            stream_scores = self._compute_stream_scores([spec_g, spec_local, spec_hand])
+            stacked_mod = stacked.copy()
+            for i in range(3):
+                if 1 + i < stacked_mod.shape[0]:
+                    stacked_mod[1 + i] = stacked_mod[1 + i] * float(stream_scores[i])
+            t_spec = torch.tensor(stacked_mod, dtype=torch.float32, device=self.device).unsqueeze(0)  # 1 x C x n_mels x T
+            c_in = t_spec.shape[1]
+            if self.spec_net.conv1.in_channels != c_in:
+                adapter = nn.Conv2d(c_in, self.spec_net.conv1.in_channels, kernel_size=1, bias=False).to(self.device)
+                old_spec = self.spec_net
+                class _WrappedSpec(nn.Module):
+                    def __init__(self, adapter, base):
+                        super().__init__()
+                        self.adapter = adapter
+                        self.base = base
+                    def forward(self, x):
+                        return self.base(self.adapter(x))
+                wrapped = _WrappedSpec(adapter, old_spec).to(self.device)
+                self._modules.pop('spec_net', None)
+                self.spec_net = wrapped
+                self.register_module("spec_net", self.spec_net)
+            with torch.no_grad() if not self.training else contextlib.nullcontext():
+                emb_t = self.spec_net(t_spec)  # 1 x emb_dim
+            emb_np = emb_t.squeeze(0).cpu().numpy()
+            emb_np = emb_np / (np.linalg.norm(emb_np) + 1e-12)
+            outputs_emb.append(emb_np)
+            outputs_spec.append(torch.tensor(stacked_mod, dtype=torch.float32, device=self.device))
+        if return_embedding:
+            emb_stack = np.stack(outputs_emb, axis=0).astype(np.float32)
+            return torch.tensor(emb_stack, dtype=torch.float32, device=self.device)
+        else:
+            return torch.stack(outputs_spec, dim=0).to(self.device)
 
 def logsumexp(a: List[float]) -> float:
     if not a:
@@ -8370,9 +9299,9 @@ class MagicTokenizer(nn.Module):
         self.embed_dim = cfg.get("embed_dim", 512)
         self.filter_kernel = cfg.get("filter_kernel", 1024)
         self.hop = cfg.get("hop", 256)
-
+        self.backbone_extractor = BackboneFeatureExtractor()
         self.tokenizer_filter = LearnableFilterbank(n_mels=self.n_mels, kernel_size=self.filter_kernel, hop=self.hop)
-        self.image_adapter = ImageAdapter(n_mels=self.n_mels)
+        self.image_adapter = ImageAdapter(n_mels=self.n_mels, backbone_extractor=self.backbone_extractor)
         self.text_adapter = TextAdapter(n_mels=self.n_mels)
         self.tab_adapter = TabularAdapter(n_mels=self.n_mels)
 

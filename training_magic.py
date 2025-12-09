@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union, cast
 import joblib
 import numpy as np
 import pandas as pd
+from pandas.api.types import is_string_dtype
 import PIL.Image as PIL_Image
 import soundfile as sf
 import torch
@@ -37,6 +38,7 @@ import torch.distributed as dist
 from torch.cuda.amp import autocast, GradScaler
 from torch.nn.utils import clip_grad_norm_, clip_grad_value_
 from torch.utils.data import DataLoader, Dataset, TensorDataset
+from torch import LongTensor
 from tqdm import tqdm
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -82,6 +84,7 @@ import collections.abc as _cab
 import pandas as _pd
 import yaml as _yaml
 import subprocess as _subprocess
+from collections import Counter
 BatchType = Dict[str, torch.Tensor]
 
 @dataclass
@@ -185,6 +188,197 @@ def _is_hf_identifier_or_url(s: str) -> bool:
         return True
     return False
 
+def load_text_pairs(ds_info: dict) -> Tuple[Optional[List[str]], Optional[List[str]], Optional[str]]:
+    try:
+        if not ds_info or ds_info.get("type", "none") == "none":
+            return None, None, "no dataset specified"
+        typ = ds_info.get("type", "none")
+        if typ == "hf":
+            hf_id = ds_info.get("id")
+            if not hf_id:
+                return None, None, "hf dataset id missing"
+            datasets_mod = None
+            try:
+                import datasets as _datasets_mod
+                datasets_mod = _datasets_mod
+            except Exception:
+                return None, None, "datasets library not installed"
+            try:
+                ds = datasets_mod.load_dataset(hf_id)
+            except Exception as e:
+                return None, None, f"failed to load hf dataset '{hf_id}': {e}"
+            chosen = None
+            for s in ("train", "validation", "test"):
+                if s in ds and len(ds[s]) > 0:
+                    chosen = ds[s]
+                    break
+            if chosen is None:
+                try:
+                    first = list(ds.keys())[0]
+                    chosen = ds[first]
+                except Exception:
+                    return None, None, "hf dataset has no usable splits"
+            try:
+                df = chosen.to_pandas()
+            except Exception:
+                try:
+                    df = datasets_mod.Dataset.from_dict(dict(chosen[:])).to_pandas()
+                except Exception:
+                    inputs, outputs = [], []
+                    for row in chosen:
+                        rowd = dict(row)
+                        inp = rowd.get("input") or rowd.get("prompt") or rowd.get("source") or rowd.get("text") or ""
+                        out = rowd.get("output") or rowd.get("response") or rowd.get("target") or rowd.get("label") or ""
+                        inputs.append(str(inp))
+                        outputs.append(str(out))
+                    if not inputs:
+                        return None, None, "hf dataset appears empty"
+                    return inputs, outputs, None
+            df_cols = [c.lower() for c in df.columns]
+            inp_col = None
+            out_col = None
+            for c in df.columns:
+                cl = c.lower()
+                if cl in ("input", "prompt", "source", "text", "question"):
+                    inp_col = c
+                    break
+            for c in df.columns:
+                cl = c.lower()
+                if cl in ("output", "response", "target", "answer"):
+                    out_col = c
+                    break
+            if inp_col is None and len(df.columns) == 1:
+                inp_col = df.columns[0]
+            if inp_col is None:
+                return None, None, "no input-like column found in hf dataset"
+            if out_col is None:
+                outputs = [""] * len(df)
+            else:
+                outputs = df[out_col].astype(str).fillna("").tolist()
+            inputs = df[inp_col].astype(str).fillna("").tolist()
+            if not inputs:
+                return None, None, "no usable text rows in hf dataset"
+            return inputs, outputs, None
+        if typ == "local":
+            path = ds_info.get("path")
+            if not path:
+                return None, None, "local dataset path missing"
+            p = Path(path)
+            if not p.exists():
+                return None, None, f"local path not found: {path}"
+            if p.is_dir():
+                candidates = list(p.rglob("*.jsonl")) + list(p.rglob("*.ndjson"))
+                if not candidates:
+                    candidates = list(p.rglob("*.csv"))
+                if not candidates:
+                    candidates = list(p.rglob("*.json"))
+                if not candidates:
+                    candidates = list(p.rglob("*.txt"))
+                if not candidates:
+                    return None, None, "no dataset files found in directory"
+                p = candidates[0]
+            suffix = p.suffix.lower()
+            if suffix in (".jsonl", ".ndjson"):
+                inputs, outputs = [], []
+                try:
+                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except Exception:
+                                continue
+                            inp = obj.get("input") or obj.get("prompt") or obj.get("source") or obj.get("text") or ""
+                            out = obj.get("output") or obj.get("response") or obj.get("target") or obj.get("answer") or ""
+                            inputs.append(str(inp))
+                            outputs.append(str(out))
+                    if not inputs:
+                        return None, None, "jsonl file contained no usable lines"
+                    return inputs, outputs, None
+                except Exception as e:
+                    return None, None, f"failed to read jsonl: {e}"
+            if suffix == ".json":
+                try:
+                    with open(p, "rt", encoding="utf-8", errors="ignore") as f:
+                        obj = json.load(f)
+                    if isinstance(obj, list):
+                        items = obj
+                    elif isinstance(obj, dict):
+                        if "data" in obj and isinstance(obj["data"], list):
+                            items = obj["data"]
+                        else:
+                            try:
+                                import pandas as _pd
+                                df = _pd.DataFrame(obj)
+                                return df.iloc[:, 0].astype(str).tolist(), (df.iloc[:, 1].astype(str).tolist() if df.shape[1] > 1 else [""]*len(df)), None
+                            except Exception:
+                                items = []
+                    else:
+                        return None, None, "unsupported json file structure"
+                    inputs, outputs = [], []
+                    for row in items:
+                        if not isinstance(row, dict):
+                            continue
+                        inp = row.get("input") or row.get("prompt") or row.get("source") or row.get("text") or ""
+                        out = row.get("output") or row.get("response") or row.get("target") or row.get("answer") or ""
+                        inputs.append(str(inp))
+                        outputs.append(str(out))
+                    if not inputs:
+                        return None, None, "json file had no usable text rows"
+                    return inputs, outputs, None
+                except Exception as e:
+                    return None, None, f"failed to read json: {e}"
+            if suffix == ".csv":
+                try:
+                    import pandas as _pd
+                    df = _pd.read_csv(p, engine="python", encoding="utf-8", on_bad_lines="skip")
+                    inp_col = None
+                    out_col = None
+                    for c in df.columns:
+                        cl = c.lower()
+                        if cl in ("input", "prompt", "source", "text", "question"):
+                            inp_col = c
+                            break
+                    for c in df.columns:
+                        cl = c.lower()
+                        if cl in ("output", "response", "target", "answer"):
+                            out_col = c
+                            break
+                    if inp_col is None and df.shape[1] >= 1:
+                        inp_col = df.columns[0]
+                    if inp_col is None:
+                        return None, None, "no input-like column found in csv"
+                    inputs = df[inp_col].astype(str).fillna("").tolist()
+                    if out_col is None:
+                        outputs = [""] * len(inputs)
+                    else:
+                        outputs = df[out_col].astype(str).fillna("").tolist()
+                    if not inputs:
+                        return None, None, "csv contained no usable rows"
+                    return inputs, outputs, None
+                except Exception as e:
+                    return None, None, f"failed to read csv: {e}"
+            if suffix == ".txt":
+                try:
+                    lines = []
+                    with open(p, "rt", encoding="utf-8", errors="ignore") as f:
+                        for ln in f:
+                            ln = ln.rstrip("\n")
+                            if ln.strip() == "":
+                                continue
+                            lines.append(ln)
+                    if not lines:
+                        return None, None, "txt file empty"
+                    return lines, [""] * len(lines), None
+                except Exception as e:
+                    return None, None, f"failed to read txt: {e}"
+            return None, None, f"unsupported local file suffix: {suffix}"
+        return None, None, f"unknown ds type: {typ}"
+    except Exception as ex:
+        return None, None, f"unexpected loader error: {ex}"
+
 def load_any_dataset_as_tabular(
     ds_info: dict,
     return_splits: bool = False,
@@ -193,18 +387,15 @@ def load_any_dataset_as_tabular(
     random_state: int = 42,
     image_hist_bins: int = 16,
     image_hist_size: int = 64,
-    audio_transcribe: bool = True
+    audio_transcribe: bool = True,
+    flatten_json_cols: bool = False,
 ):
     def import_optional(name):
         try:
             return __import__(name)
         except Exception:
             return None
-    def is_image_file(p):
-        return str(p).lower().endswith((".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"))
-    def is_audio_file(p):
-        return str(p).lower().endswith((".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aif"))
-    def try_read_jsonl(path):
+    def try_read_jsonl(path: Path):
         rows = []
         encodings = ["utf-8", "utf-8-sig", "utf-16", "latin-1"]
         for enc in encodings:
@@ -224,7 +415,7 @@ def load_any_dataset_as_tabular(
                 continue
         return None
 
-    def try_read_json(path):
+    def try_read_json(path: Path):
         encodings = ["utf-8", "utf-8-sig", "utf-16", "latin-1"]
         for enc in encodings:
             try:
@@ -238,7 +429,7 @@ def load_any_dataset_as_tabular(
                 continue
         return None
 
-    def try_read_csv(path):
+    def try_read_csv(path: Path):
         encodings = ["utf-8", "utf-8-sig", "latin-1"]
         for enc in encodings:
             try:
@@ -250,450 +441,297 @@ def load_any_dataset_as_tabular(
                 continue
         return None
 
-    def flatten_json_columns(df):
+    def try_read_parquet(path: Path):
+        try:
+            return pd.read_parquet(path)
+        except Exception:
+            return None
+
+    def try_read_txt(path: Path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                lines = [ln.rstrip("\n") for ln in f if ln.strip() != ""]
+            if lines:
+                return pd.DataFrame({"text": lines})
+        except Exception:
+            pass
+        return None
+
+    def maybe_flatten(df: pd.DataFrame):
+        if not flatten_json_cols:
+            return df
         parts = []
         for col in df.columns:
-            if df[col].apply(lambda x: isinstance(x, dict)).any():
-                try:
+            try:
+                if df[col].dropna().apply(lambda x: isinstance(x, dict)).any():
                     nested = pd.json_normalize(df[col].dropna().tolist())
                     nested = nested.reindex(df.index, fill_value=np.nan)
                     nested.columns = [f"{col}.{c}" for c in nested.columns]
                     parts.append(nested)
-                except Exception:
+                else:
                     parts.append(df[[col]])
-            else:
+            except Exception:
                 parts.append(df[[col]])
-        return pd.concat(parts, axis=1)
+        try:
+            return pd.concat(parts, axis=1)
+        except Exception:
+            return df
 
-    def guess_label_column(df):
+    def guess_label_column(df: pd.DataFrame):
         candidates = ["label", "target", "output", "y", "class", "category"]
         for c in candidates:
             if c in df.columns:
                 return c
         for c in df.columns:
-            if df[c].dtype == object:
-                nunique = df[c].nunique(dropna=True)
-                if 1 < nunique <= max(100, len(df) // 10):
-                    return c
-        if df.shape[1] >= 2:
-            return df.columns[-1]
+            try:
+                if is_string_dtype(df[c]) or isinstance(df[c].dtype, pd.CategoricalDtype):
+                    nunique = df[c].nunique(dropna=True)
+                    if 1 < nunique <= max(100, len(df) // 10):
+                        return c
+            except Exception:
+                continue
         return None
-
-    def image_feature_from_path(p):
-        try:
-            from PIL import Image
-        except Exception:
-            return None
-        try:
-            im = Image.open(p).convert("RGB")
-            im = im.resize((image_hist_size, image_hist_size))
-            arr = np.asarray(im) / 255.0
-            feats = []
-            for ch in range(3):
-                h, _ = np.histogram(arr[:, :, ch].ravel(), bins=image_hist_bins, range=(0, 1), density=True)
-                feats.extend(h.tolist())
-                feats.append(float(arr[:, :, ch].mean()))
-                feats.append(float(arr[:, :, ch].std()))
-            return np.array(feats, dtype=float)
-        except Exception:
-            return None
-    def audio_transcribe_or_features(path):
-        whisper_mod = import_optional("whisper")
-        if whisper_mod is not None and audio_transcribe:
-            try:
-                model = whisper_mod.load_model("small", device="cpu")
-                res = model.transcribe(str(path))
-                text = res.get("text", None)
-                if text:
-                    return {"transcript": text}
-            except Exception:
-                pass
-
-        sr = import_optional("speech_recognition")
-        if sr is not None and audio_transcribe:
-            try:
-                r = sr.Recognizer()
-                with sr.AudioFile(str(path)) as source:
-                    audio = r.record(source)
-                try:
-                    txt = r.recognize_sphinx(audio)
-                    return {"transcript": txt}
-                except Exception:
-                    try:
-                        txt = r.recognize_google(audio)
-                        return {"transcript": txt}
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-        try:
-            data, sr_rate = sf.read(str(path))
-            duration = len(data) / float(sr_rate) if sr_rate > 0 else None
-            try:
-                rms = float(np.sqrt(np.mean(np.square(data.astype(float)))))
-            except Exception:
-                rms = None
-            return {"duration": duration, "rms": rms}
-        except Exception:
-            import wave
-            try:
-                with wave.open(str(path), "rb") as w:
-                    frames = w.getnframes()
-                    rate = w.getframerate()
-                    duration = frames / float(rate) if rate else None
-                    return {"duration": duration}
-            except Exception:
-                return None
-
-    def text_to_features(series):
-        vectorizer = import_optional("sklearn.feature_extraction.text")
-        if vectorizer is not None:
-            try:
-                from sklearn.feature_extraction.text import TfidfVectorizer
-                tf = TfidfVectorizer(max_features=512)
-                mats = tf.fit_transform(series.astype(str).fillna("")).toarray()
-                return mats
-            except Exception:
-                pass
-        arr = np.array([len(str(s)) for s in series], dtype=float).reshape(-1, 1)
-        return arr
-
-    def label_encode(y):
-        if y is None:
+    def simple_label_encode(y_series):
+        if y_series is None:
             return None, None
         try:
-            le = LabelEncoder()
-            y_enc = le.fit_transform(_np.asarray(y).astype(str))
-            return y_enc, le
-        except Exception:
-            vals = list(dict.fromkeys([str(v) for v in list(y)]))
+            y_arr = np.asarray(y_series)
+            if np.issubdtype(y_arr.dtype, np.number):
+                return y_arr.astype(int), None
+            vals = list(dict.fromkeys([str(v) for v in list(y_series)]))
             mapping = {v: i for i, v in enumerate(vals)}
-            y_enc = np.array([mapping[str(v)] for v in y], dtype=int)
+            y_enc = np.array([mapping.get(str(v), -1) for v in y_series], dtype=int)
             return y_enc, mapping
+        except Exception:
+            return None, None
 
-    def stratified_splits(X_arr, y_arr, val_frac, test_frac, random_state=random_state):
+    def create_splits(df: pd.DataFrame, y_enc, val_frac, test_frac, random_state):
+        from math import floor
         try:
-            n = len(y_arr)
-            if test_frac + val_frac >= 1.0:
-                return None
-            test_size = test_frac
-            val_size_local = val_frac / (1.0 - test_size) if (1.0 - test_size) > 0 else 0.0
-            unique_y = np.unique(y_arr)
-            if len(unique_y) > 1 and n >= (len(unique_y) * 2):
-                X_rest, X_test, y_rest, y_test = train_test_split(
-                    X_arr, y_arr, test_size=test_size, random_state=random_state, stratify=y_arr
-                )
-                if val_size_local > 0:
-                    X_train, X_val, y_train, y_val = train_test_split(
-                        X_rest, y_rest, test_size=val_size_local, random_state=random_state, stratify=y_rest
-                    )
-                else:
-                    X_train, X_val, y_train, y_val = X_rest, np.array([]), y_rest, np.array([])
-            else:
-                idx = np.arange(len(y_arr))
-                rng = np.random.RandomState(random_state)
-                rng.shuffle(idx)
-                n_test = int(math.floor(test_frac * len(y_arr)))
-                n_val = int(math.floor(val_frac * len(y_arr)))
-                test_idx = idx[:n_test]
-                val_idx = idx[n_test:n_test + n_val]
-                train_idx = idx[n_test + n_val:]
-                X_train, X_val, X_test = X_arr[train_idx], X_arr[val_idx], X_arr[test_idx]
-                y_train, y_val, y_test = y_arr[train_idx], y_arr[val_idx], y_arr[test_idx]
+            if y_enc is not None:
+                try:
+                    from sklearn.model_selection import train_test_split
+                    y_str = np.asarray(y_enc)
+                    X_rest, X_test, y_rest, y_test = train_test_split(df, y_str, test_size=test_frac, random_state=random_state, stratify=y_str)
+                    if val_frac > 0:
+                        val_frac_of_rest = val_frac / (1.0 - test_frac) if (1.0 - test_frac) > 0 else 0.0
+                        X_train, X_val, y_train, y_val = train_test_split(X_rest, y_rest, test_size=val_frac_of_rest, random_state=random_state, stratify=y_rest)
+                    else:
+                        X_train, X_val, y_train, y_val = X_rest, pd.DataFrame(columns=df.columns), y_rest, np.array([])
+                    return {
+                        "X_train": X_train.reset_index(drop=True),
+                        "X_val": X_val.reset_index(drop=True),
+                        "X_test": X_test.reset_index(drop=True),
+                        "y_train": np.asarray(y_train),
+                        "y_val": np.asarray(y_val),
+                        "y_test": np.asarray(y_test),
+                    }
+                except Exception:
+                    pass
+            n = len(df)
+            idx = np.arange(n)
+            rng = np.random.RandomState(random_state)
+            rng.shuffle(idx)
+            n_test = int(math.floor(test_frac * n))
+            n_val = int(math.floor(val_frac * n))
+            test_idx = idx[:n_test]
+            val_idx = idx[n_test:n_test + n_val]
+            train_idx = idx[n_test + n_val:]
+            X_train = df.iloc[train_idx].reset_index(drop=True)
+            X_val = df.iloc[val_idx].reset_index(drop=True)
+            X_test = df.iloc[test_idx].reset_index(drop=True)
+            y_train = None if y_enc is None else np.asarray(y_enc)[train_idx]
+            y_val = None if y_enc is None else np.asarray(y_enc)[val_idx]
+            y_test = None if y_enc is None else np.asarray(y_enc)[test_idx]
             return {
-                "X_train": np.asarray(X_train),
-                "X_val": np.asarray(X_val),
-                "X_test": np.asarray(X_test),
-                "y_train": np.asarray(y_train),
-                "y_val": np.asarray(y_val),
-                "y_test": np.asarray(y_test),
+                "X_train": X_train,
+                "X_val": X_val,
+                "X_test": X_test,
+                "y_train": y_train,
+                "y_val": y_val,
+                "y_test": y_test
             }
         except Exception:
             return None
     try:
         typ = str(ds_info.get("type", "none")).lower() if ds_info is not None else "none"
-        if typ == "none" or typ is None:
-            return (None, None, False, None) if not return_splits else (None, None, False, None, None)
+        if typ in ("none", None):
+            if not return_splits:
+                return (None, None, False, "Dataset type missing (ds_info['type']).")
+            else:
+                return (None, None, False, "Dataset type missing (ds_info['type']).", None)
         if typ == "hf":
             dsid = ds_info.get("id")
             if not dsid:
-                err = "HF dataset id missing."
-                return (None, None, False, err) if not return_splits else (None, None, False, err, None)
+                if not return_splits:
+                    return (None, None, False, "HF dataset id missing.")
+                else:
+                    return (None, None, False, "HF dataset id missing.", None)
             datasets_mod = import_optional("datasets")
             if datasets_mod is None:
-                err = "datasets library not installed. Install via `pip install datasets`."
-                return (None, None, False, err) if not return_splits else (None, None, False, err, None)
+                if not return_splits:
+                    return (None, None, False, "datasets library not installed.")
+                else:
+                    return (None, None, False, "datasets library not installed.", None)
             try:
                 from datasets import load_dataset as hf_load_dataset
                 ds = hf_load_dataset(dsid)
             except Exception as e:
-                err = f"Failed to load hf dataset '{dsid}': {e}"
-                return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-            chosen = None
-            for split_name in ("train", "validation", "test"):
-                if split_name in ds and len(ds[split_name]) > 0:
-                    chosen = ds[split_name]
-                    break
-            if chosen is None:
-                try:
-                    first = list(ds.keys())[0]
-                    chosen = ds[first]
-                except Exception:
-                    err = "HF dataset has no usable splits."
-                    return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-            df = pd.DataFrame(chosen)
+                if not return_splits:
+                    return (None, None, False, f"Failed to load HF dataset '{dsid}': {e}")
+                else:
+                    return (None, None, False, f"Failed to load HF dataset '{dsid}': {e}", None)
+            available = {}
+            for s in ("train", "validation", "test"):
+                if s in ds and len(ds[s]) > 0:
+                    try:
+                        available[s] = pd.DataFrame(ds[s])
+                    except Exception:
+                        try:
+                            available[s] = pd.DataFrame(list(ds[s]))
+                        except Exception:
+                            available[s] = None
+            if available:
+                train_df = maybe_flatten(available.get("train", pd.DataFrame()))
+                val_df = maybe_flatten(available.get("validation", pd.DataFrame()))
+                test_df = maybe_flatten(available.get("test", pd.DataFrame()))
+                combined = pd.concat([d for d in (train_df, val_df, test_df) if d is not None and not d.empty], ignore_index=True) if not return_splits else None
+                if not return_splits:
+                    df = combined if combined is not None else train_df
+                    label_col = guess_label_column(df) if df is not None else None
+                    if label_col is None:
+                        y_enc, label_map = None, None
+                    else:
+                        y_enc, label_map = simple_label_encode(df[label_col])
+                    is_tabular = True if (df is not None and y_enc is not None) else False
+                    return (df if df is not None else None, y_enc, is_tabular, None)
+                else:
+                    base_df = pd.concat([d for d in (train_df, val_df, test_df) if d is not None and not d.empty], ignore_index=True)
+                    label_col = guess_label_column(base_df) if base_df is not None and not base_df.empty else None
+                    y_train = y_val = y_test = None
+                    if label_col is not None:
+                        try:
+                            y_train, map_ = simple_label_encode(train_df[label_col]) if train_df is not None and not train_df.empty else (None, None)
+                            y_val, _ = simple_label_encode(val_df[label_col]) if val_df is not None and not val_df.empty else (None, None)
+                            y_test, _ = simple_label_encode(test_df[label_col]) if test_df is not None and not test_df.empty else (None, None)
+                        except Exception:
+                            y_train = y_val = y_test = None
+                    splits = {"X_train": train_df, "X_val": val_df, "X_test": test_df, "y_train": y_train, "y_val": y_val, "y_test": y_test}
+                    is_tabular = True if (train_df is not None and y_train is not None) else False
+                    return (None, None, is_tabular, None, splits)
+            try:
+                first = list(ds.keys())[0]
+                df = pd.DataFrame(ds[first])
+                df = maybe_flatten(df)
+            except Exception as e:
+                if not return_splits:
+                    return (None, None, False, f"HF dataset has no usable splits: {e}")
+                else:
+                    return (None, None, False, f"HF dataset has no usable splits: {e}", None)
+            label_col = guess_label_column(df)
+            y_enc, label_map = (None, None) if label_col is None else simple_label_encode(df[label_col])
+            is_tabular = True if (df is not None and y_enc is not None) else False
+            if not return_splits:
+                return (df, y_enc, is_tabular, None)
+            else:
+                splits = create_splits(df, y_enc, val_size, test_size, random_state)
+                return (None if df is None else df, y_enc, is_tabular, None, splits)
         elif typ == "local":
             path = ds_info.get("path")
             if not path:
-                err = "Local dataset path missing."
-                return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-            path = Path(path)
-            if not path.exists():
-                err = f"Local dataset path not found: {path}"
-                return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-            if path.is_dir():
+                if not return_splits:
+                    return (None, None, False, "Local dataset path missing.")
+                else:
+                    return (None, None, False, "Local dataset path missing.", None)
+            p = Path(path)
+            if not p.exists():
+                if not return_splits:
+                    return (None, None, False, f"Local dataset path not found: {p}")
+                else:
+                    return (None, None, False, f"Local dataset path not found: {p}", None)
+            if p.is_dir():
                 dataframes = []
-                image_paths = []
-                audio_paths = []
-                for p in path.rglob("*"):
-                    if p.is_dir():
+                for child in sorted(p.iterdir()):
+                    if child.is_dir():
                         continue
-                    if is_image_file(p):
-                        image_paths.append(p)
+                    ext = child.suffix.lower()
+                    df_read = None
+                    if ext in (".jsonl", ".ndjson"):
+                        df_read = try_read_jsonl(child)
+                    elif ext == ".json":
+                        df_read = try_read_json(child)
+                    elif ext == ".parquet":
+                        df_read = try_read_parquet(child)
+                    elif ext == ".csv":
+                        df_read = try_read_csv(child)
+                    elif ext == ".txt":
+                        df_read = try_read_txt(child)
+                    else:
                         continue
-                    if is_audio_file(p):
-                        audio_paths.append(p)
-                        continue
-                    if p.suffix.lower() in (".jsonl", ".ndjson"):
-                        df_read = try_read_jsonl(p)
-                        if df_read is not None:
-                            dataframes.append(df_read)
-                    elif p.suffix.lower() == ".json":
-                        df_read = try_read_json(p)
-                        if df_read is not None:
-                            dataframes.append(df_read)
-                    elif p.suffix.lower() == ".csv":
-                        df_read = try_read_csv(p)
-                        if df_read is not None:
-                            dataframes.append(df_read)
-                    elif p.suffix.lower() == ".parquet":
-                        try:
-                            dataframes.append(pd.read_parquet(p))
-                        except Exception:
-                            continue
-                    elif p.suffix.lower() == ".txt":
-                        try:
-                            df_txt = pd.read_csv(
-                                p,
-                                header=None,
-                                names=["text"],
-                                sep="\n",
-                                encoding="utf-8",
-                                encoding_errors="ignore",
-                                low_memory=True
-                            )
-                            dataframes.append(df_txt)
-                        except Exception:
-                            try:
-                                with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                                    lines = [ln.rstrip("\n") for ln in f if ln.strip() != ""]
-                                    if lines:
-                                        dataframes.append(pd.DataFrame({"text": lines}))
-                            except Exception:
-                                continue
+                    if df_read is not None:
+                        dataframes.append(df_read)
                 if dataframes:
                     try:
                         df = pd.concat(dataframes, ignore_index=True, sort=False)
                     except Exception:
                         df = dataframes[0]
-                elif image_paths:
+                else:
+                    image_exts = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}
+                    audio_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aif"}
                     rows = []
-                    for ip in image_paths:
-                        label = ip.parent.name if ip.parent != path else None
-                        rows.append({"image_path": str(ip), "label": label})
-                    df = pd.DataFrame(rows)
-                elif audio_paths:
-                    rows = []
-                    for ap in audio_paths:
-                        label = ap.parent.name if ap.parent != path else None
-                        rows.append({"audio_path": str(ap), "label": label})
-                    df = pd.DataFrame(rows)
-                else:
-                    err = "No readable files (csv/json/jsonl/parquet/txt/image/audio) found in directory."
-                    return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-            else:
-                ext = path.suffix.lower()
-                df = None
-                if ext == ".jsonl":
-                    df = try_read_jsonl(path)
-                elif ext == ".json":
-                    df = try_read_json(path)
-                elif ext == ".csv":
-                    df = try_read_csv(path)
-                elif ext == ".txt":
-                    try:
-                        df = pd.read_csv(
-                            path,
-                            header=None,
-                            names=["text"],
-                            sep="\n",
-                            encoding="utf-8",
-                            encoding_errors="ignore",
-                            low_memory=True
-                        )
-                    except Exception:
-                        try:
-                            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                                lines = [ln.rstrip("\n") for ln in f if ln.strip() != ""]
-                                if lines:
-                                    df = pd.DataFrame({"text": lines})
-                        except Exception:
-                            df = None
-                elif ext == ".parquet":
-                    try:
-                        df = pd.read_parquet(path)
-                    except Exception as e:
-                        err = f"Failed to read parquet: {e}"
-                        return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-                else:
-                    err = f"Unsupported local file type: {ext}"
-                    return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-                if df is None:
-                    err = f"Could not parse file: {path}"
-                    return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-        else:
-            err = f"Unknown dataset type: {typ}"
-            return (None, None, False, err) if not return_splits else (None, None, False, err, None)
-        try:
-            df = flatten_json_columns(df)
-        except Exception:
-            pass
-        label_col = guess_label_column(df)
-        if label_col is None:
-            if "image_path" in df.columns:
-                df["label"] = df["image_path"].apply(lambda p: Path(p).parent.name if p else None)
-                label_col = "label"
-            elif "audio_path" in df.columns:
-                df["label"] = df["audio_path"].apply(lambda p: Path(p).parent.name if p else None)
-                label_col = "label"
-        if label_col is None:
-            y = None
-        else:
-            y = df[label_col].values
-        X_parts = []
-        image_hist_bins = 16
-        if "image_path" in df.columns:
-            feats = []
-            for p in df["image_path"].fillna("").astype(str).tolist():
-                if p and Path(p).exists():
-                    f = image_feature_from_path(p)
-                    if f is None:
-                        f = np.zeros((image_hist_bins * 3 + 6,), dtype=float)
-                else:
-                    f = np.zeros((image_hist_bins * 3 + 6,), dtype=float)
-                feats.append(f)
-            if feats:
-                X_img = np.vstack(feats)
-                X_parts.append(X_img)
-        if "audio_path" in df.columns:
-            transcripts = []
-            audio_feats = []
-            for p in df["audio_path"].fillna("").astype(str).tolist():
-                if not p or not Path(p).exists():
-                    transcripts.append("")
-                    audio_feats.append([0.0, 0.0])
-                    continue
-                at = audio_transcribe_or_features(p)
-                if at is None:
-                    transcripts.append("")
-                    audio_feats.append([0.0, 0.0])
-                elif "transcript" in at and at["transcript"]:
-                    transcripts.append(at["transcript"])
-                    audio_feats.append([at.get("duration", 0.0) or 0.0, at.get("rms", 0.0) or 0.0])
-                else:
-                    transcripts.append("")
-                    audio_feats.append([at.get("duration", 0.0) or 0.0, at.get("rms", 0.0) or 0.0])
-            tf = text_to_features(pd.Series(transcripts))
-            X_parts.append(tf)
-            X_parts.append(np.asarray(audio_feats, dtype=float))
-        textcols = [c for c in df.columns if c.lower() in ("text", "sentence", "content", "prompt", "question", "body", "comment", "translation")]
-        if textcols:
-            combined = df[textcols].astype(str).fillna("").agg(" ".join, axis=1)
-            tf = text_to_features(combined)
-            X_parts.append(tf)
-        numeric_cols = [c for c in df.columns if c != label_col and pd.api.types.is_numeric_dtype(df[c])]
-        if numeric_cols:
-            try:
-                X_num = df[numeric_cols].fillna(0).values.astype(float)
-                X_parts.append(X_num)
-            except Exception:
-                pass
-        if not X_parts:
-            if df.shape[1] >= (2 if label_col is not None else 1):
-                other_cols = [c for c in df.columns if c != label_col]
-                mats = []
-                for c in other_cols:
-                    if pd.api.types.is_numeric_dtype(df[c]):
-                        mats.append(df[c].fillna(0).values.reshape(-1, 1).astype(float))
+                    for child in sorted(p.rglob("*")):
+                        if child.is_file():
+                            if child.suffix.lower() in image_exts:
+                                rows.append({"image_path": str(child)})
+                            elif child.suffix.lower() in audio_exts:
+                                rows.append({"audio_path": str(child)})
+                    if rows:
+                        df = pd.DataFrame(rows)
                     else:
-                        vals = df[c].astype(str).fillna("")
-                        lens = vals.apply(len).values.reshape(-1, 1).astype(float)
-                        mats.append(lens)
-                if mats:
-                    try:
-                        X_parts.append(np.hstack(mats))
-                    except Exception:
-                        X_parts.append(np.vstack([m.ravel() for m in mats]).T)
-        if not X_parts:
-            X = None
-        else:
-            try:
-                X = np.hstack([np.asarray(p, dtype=float) for p in X_parts])
-            except Exception:
-                maxr = max(p.shape[0] for p in X_parts)
-                padded = []
-                for p in X_parts:
-                    pa = np.asarray(p, dtype=float)
-                    if pa.shape[0] < maxr:
-                        pad_num = maxr - pa.shape[0]
-                        if pa.ndim == 1:
-                            pa = np.concatenate([pa, np.zeros(pad_num)])
+                        if not return_splits:
+                            return (None, None, False, "No readable dataset files found in directory (data or media).")
                         else:
-                            pad_rows = np.zeros((pad_num, pa.shape[1]), dtype=float)
-                            pa = np.vstack([pa, pad_rows])
-                    padded.append(pa)
-                X = np.hstack(padded)
-        label_encoder_obj = None
-        if y is None:
-            y_enc = None
-        else:
-            try:
-                y_arr = np.asarray(y)
-                if np.issubdtype(y_arr.dtype, np.number):
-                    y_enc = y_arr.astype(int)
+                            return (None, None, False, "No readable dataset files found in directory (data or media).", None)
+            else:
+                ext = p.suffix.lower()
+                df = None
+                if ext in (".jsonl", ".ndjson"):
+                    df = try_read_jsonl(p)
+                elif ext == ".json":
+                    df = try_read_json(p)
+                elif ext == ".parquet":
+                    df = try_read_parquet(p)
+                elif ext == ".csv":
+                    df = try_read_csv(p)
+                elif ext == ".txt":
+                    df = try_read_txt(p)
                 else:
-                    y_enc, label_encoder_obj = label_encode(y_arr)
-            except Exception:
-                y_enc, label_encoder_obj = label_encode(y)
-        is_tabular = True if (X is not None and y_enc is not None) else False
-        splits = None
-        if return_splits and X is not None and y_enc is not None:
-            try:
-                splits = stratified_splits(np.asarray(X), np.asarray(y_enc), val_size, test_size, random_state=random_state)
-            except Exception:
-                splits = None
-        if not return_splits:
-            return (np.asarray(X) if X is not None else None,
-                    np.asarray(y_enc) if y_enc is not None else None,
-                    is_tabular,
-                    None)
+                    if not return_splits:
+                        return (None, None, False, f"Unsupported local file type: {ext}")
+                    else:
+                        return (None, None, False, f"Unsupported local file type: {ext}", None)
+                if df is None:
+                    if not return_splits:
+                        return (None, None, False, f"Could not parse file: {p}")
+                    else:
+                        return (None, None, False, f"Could not parse file: {p}", None)
+            df = maybe_flatten(df)
+            label_col = guess_label_column(df)
+            if label_col is None:
+                y_enc, label_map = None, None
+            else:
+                y_enc, label_map = simple_label_encode(df[label_col])
+            is_tabular = True if (df is not None and y_enc is not None) else False
+            if not return_splits:
+                return (df, y_enc, is_tabular, None)
+            else:
+                splits = create_splits(df, y_enc, val_size, test_size, random_state)
+                return (df, y_enc, is_tabular, None, splits)
         else:
-            return (np.asarray(X) if X is not None else None,
-                    np.asarray(y_enc) if y_enc is not None else None,
-                    is_tabular,
-                    None,
-                    splits)
+            if not return_splits:
+                return (None, None, False, f"Unknown dataset type: {typ}")
+            else:
+                return (None, None, False, f"Unknown dataset type: {typ}", None)
     except Exception as ex:
         if not return_splits:
             return (None, None, False, f"Unexpected loader error: {ex}")
@@ -1321,7 +1359,6 @@ class VideoVisualizerWidget(QFrame):
                         arr = (255 * np.clip(arr, 0, 1)).astype(np.uint8)
                     if arr.ndim == 3 and arr.shape[2] == 4:
                         arr = arr[..., :3]
-                    # overlay with PIL
                     try:
                         img = Image.fromarray(arr)
                         img = add_overlay_pil(img, overlay_text)
@@ -1445,16 +1482,13 @@ class VideoVisualizerWidget(QFrame):
                 traceback.print_exc()
             sys.exit(0)
     ''').lstrip()
-
             os.makedirs(self._tmp_dir, exist_ok=True)
             script_path = str(self._tmp_dir / f"pil_fs_player_{uuid.uuid4().hex}.py")
             with open(script_path, "w", encoding="utf-8") as fh:
                 fh.write(script)
-
             args = [os.sys.executable, script_path, path, "--text", overlay_text]
             subprocess.Popen(args, close_fds=True)
             return True
-
         except Exception as e:
             logger.exception("Failed to launch PIL fullscreen player: %s", e)
             return False
@@ -1467,7 +1501,6 @@ class VideoVisualizerWidget(QFrame):
                 except Exception:
                     pass
                 self._init_watchdog_timer = None
-
             if self.media_player is not None:
                 try:
                     self.media_player.stop()
@@ -1477,13 +1510,11 @@ class VideoVisualizerWidget(QFrame):
                     self.media_player.deleteLater()
                 except Exception:
                     pass
-
             if self.video_widget is not None:
                 try:
                     self.video_widget.deleteLater()
                 except Exception:
                     pass
-
             if self.audio_output is not None:
                 try:
                     self.audio_output.deleteLater()
@@ -1495,7 +1526,6 @@ class VideoVisualizerWidget(QFrame):
             self.audio_output = None
             self._media_ready = False
             self._suspend_geometry = False
-
         try:
             if self._tmp_media_file and os.path.exists(self._tmp_media_file):
                 try:
@@ -1533,16 +1563,12 @@ class VideoVisualizerWidget(QFrame):
                     status_name = QMediaPlayer.MediaStatus(status).name
                 except Exception:
                     status_name = str(status)
-
             logger.debug("mediaStatusChanged -> %s (%s)", status, status_name)
             self._last_status = f"media_status:{status_name}"
-
             good_status_names = {"LoadedMedia", "BufferedMedia", "StalledMedia", "BufferingMedia"}
-
             if status_name in good_status_names:
                 self._media_ready = True
                 self._suspend_geometry = False
-
                 try:
                     if self.video_widget is not None:
                         self.video_widget.show()
@@ -1555,7 +1581,6 @@ class VideoVisualizerWidget(QFrame):
                         self.video_widget.updateGeometry()
                 except Exception:
                     pass
-
                 if self._placeholder_alive:
                     try:
                         self._video_placeholder.deleteLater()
@@ -1565,21 +1590,17 @@ class VideoVisualizerWidget(QFrame):
                         except Exception:
                             pass
                     self._placeholder_alive = False
-
                 QTimer.singleShot(30, lambda: self.resize_timer.start(30))
-
                 try:
                     if self._init_watchdog_timer is not None:
                         self._init_watchdog_timer.stop()
                 except Exception:
                     pass
-
                 try:
                     if self.overlay_label.text() == "Loading...":
-                        self._apply_text_now("")  # clear it
+                        self._apply_text_now("")
                 except Exception:
                     pass
-
                 try:
                     if self._last_source_path:
                         self._emit_media_ready(self._last_source_path)
@@ -1659,11 +1680,9 @@ class VideoVisualizerWidget(QFrame):
                 menu.addAction(a2)
                 menu.exec(ev.globalPos())
                 return True
-
             if self.video_widget is not None and obj is self.video_widget and ev.type() in (QEvent.Type.Resize, QEvent.Type.Show):
                 if not self._suspend_geometry:
                     self.resize_timer.start(20)
-
             if self._fullscreen_active and ev.type() == QEvent.Type.KeyPress:
                 try:
                     key = ev.key()
@@ -1675,7 +1694,6 @@ class VideoVisualizerWidget(QFrame):
                     pass
         except Exception:
             pass
-
         return super().eventFilter(obj, ev)
 
     def resizeEvent(self, ev):
@@ -1692,13 +1710,11 @@ class VideoVisualizerWidget(QFrame):
         try:
             vw_geo = vw.geometry()
             self.overlay.setGeometry(vw_geo)
-
             self.time_label.adjustSize()
             try:
                 self.time_label.move(self.overlay.width() - self.time_label.width() - 10, 8)
             except Exception:
                 pass
-
             label_h = self.overlay_label.sizeHint().height()
             margin = 10
             bottom_y = max(self.overlay.height() - label_h - margin, 0)
@@ -1712,14 +1728,12 @@ class VideoVisualizerWidget(QFrame):
                     pass
             else:
                 self._start_marquee_if_needed(self.overlay_label.text())
-
             try:
                 if self.video_widget is not None:
                     self.video_widget.stackUnder(self.overlay)
                     self.overlay.raise_()
             except Exception:
                 pass
-
             if getattr(self, "_fullscreen_overlay", None) is not None and self._fullscreen_active:
                 try:
                     self._mirror_overlay_to_fullscreen()
@@ -1756,7 +1770,6 @@ class VideoVisualizerWidget(QFrame):
         self._paused = not is_playing
 
     def toggle_fullscreen(self):
-        # If user prefers PIL fullscreen and we have a last source path -> launch external preview
         try:
             if getattr(self, "_use_pil_fullscreen", False) and self._last_source_path:
                 overlay_text = ""
@@ -1766,19 +1779,15 @@ class VideoVisualizerWidget(QFrame):
                     overlay_text = ""
                 launched = self._launch_pil_fullscreen_player(self._last_source_path, overlay_text)
                 if launched:
-                    return  # done; external fullscreen launched
-                # fallback to original behavior if launch failed
+                    return
         except Exception:
             pass
-
-        # --- fallback: original Qt fullscreen behaviour (unchanged) ---
         try:
             if self.video_widget is None:
                 ok = self._ensure_media()
                 if not ok:
                     logger.warning("Fullscreen requested but media subsystem unavailable.")
                     return
-
             if not self._fullscreen_active:
                 try:
                     self.video_widget.setFullScreen(True)
@@ -1850,13 +1859,11 @@ class VideoVisualizerWidget(QFrame):
                 fl.setAlignment(self.overlay_label.alignment())
                 fl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
                 self._fullscreen_overlay = fl
-                # exit button in fullscreen
                 btn = QPushButton("Exit", top)
                 btn.setToolTip("Exit fullscreen")
                 btn.setFixedSize(80, 28)
                 btn.clicked.connect(self.toggle_fullscreen)
                 self._fullscreen_exit_btn = btn
-
             self._fullscreen_overlay.setText(self.overlay_label.text())
             self._fullscreen_overlay.adjustSize()
             self._mirror_overlay_to_fullscreen()
@@ -1918,12 +1925,10 @@ class VideoVisualizerWidget(QFrame):
                 except Exception:
                     pass
             return True
-
         try:
             self._apply_text_now("Loading...")
         except Exception:
             pass
-
         self._pending_request = (path_or_url, bool(autoplay))
         if self._inflight_request is None:
             QTimer.singleShot(0, self._process_next_request)
@@ -2023,7 +2028,6 @@ class VideoVisualizerWidget(QFrame):
                         self._guarded_play()
                     except Exception:
                         pass
-
             self._inflight_request = None
         except Exception:
             logger.exception("Unhandled exception processing request")
@@ -2359,6 +2363,7 @@ class MagicTrainerGUI(QWidget):
         self._recent_configs.insert(0, path)
         self._recent_configs = self._recent_configs[:10]
 
+    # noinspection PyTypeChecker
     def _build_ui(self):
         main_layout = QVBoxLayout()
         main_layout.setContentsMargins(8, 8, 8, 8)
@@ -3742,7 +3747,6 @@ LOG_ARG = _known.log
 OUT_ARG = _known.out
 FRAMES_ARG = _known.frames
 FPS_ARG = _known.fps
-
 import json
 import math
 import numpy as np
@@ -3754,41 +3758,33 @@ from matplotlib.animation import FuncAnimation, FFMpegWriter
 from matplotlib.patches import Patch
 from matplotlib.colors import to_rgba
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
-
 LOG_FILE = "arch_log.jsonl"
 OUT_VIDEO = "model_brain_glow.mp4"
 OUT_SNAPSHOT = "model_brain_glow.png"
 FRAMES = 360
 FPS = 20
-
 SPRING_K = 8.0
 SPRING_ITERS = 200
 FINAL_SCALE = 4.0
-
 BASE_SIZE = 700
 GLOBAL_PULSE_AMPL = 160
 ACTIVE_PULSE_AMPL = 420
-
 HALO_LAYERS = 3
 HALO_SCALES = [2.6, 4.6, 8.0]
 HALO_BASE_ALPHAS = [0.10, 0.06, 0.03]
-
 NODE_ENLARGE_AMPL = 750     
 NODE_ENLARGE_DURATION = 10     
-
 METAL_COLORS = {
     "gold": "#D4AF37",
     "silver": "#C0C0C0",
     "bronze": "#B9F2FF",
     "copper": "#B87333"
 }
-
 SPARKLES_PER_NODE = 12
 SPARKLE_DURATION = 10
 SPARKLE_MAX_RADIUS = 1.2
 SPARKLE_BASE_SIZE = 18
 SPARKLE_PEAK_ALPHA = 1.0
-
 if LOG_ARG:
     LOG_FILE = LOG_ARG
 if OUT_ARG:
@@ -3798,7 +3794,6 @@ if FRAMES_ARG:
     FRAMES = FRAMES_ARG
 if FPS_ARG:
     FPS = FPS_ARG
-
 events = []
 try:
     with open(LOG_FILE, "r", encoding="utf-8") as f:
@@ -3812,13 +3807,10 @@ try:
                 continue
 except FileNotFoundError:
     raise SystemExit(f"Log file not found: {LOG_FILE}")
-
 if not events:
     raise SystemExit(f"No valid events in {LOG_FILE} to drive visualization")
-
 nodes = set()
 edges = []
-
 for e in events:
     func = e.get("function", "")
     output = e.get("output", {})
@@ -3836,16 +3828,13 @@ for e in events:
 
 if not nodes:
     raise SystemExit("No nodes found in log — nothing to visualize")
-
 nodes_sorted = sorted(nodes)
-
 G = nx.DiGraph()
 for n in nodes_sorted:
     G.add_node(n)
 for src, dst in edges:
     if src in nodes_sorted and dst in nodes_sorted:
         G.add_edge(src, dst)
-
 node_types = {}
 for n in nodes_sorted:
     nl = n.lower()
@@ -3857,7 +3846,6 @@ for n in nodes_sorted:
         node_types[n] = "difformer"
     else:
         node_types[n] = "misc"
-
 type_to_metal = {
     "encoder": METAL_COLORS["gold"],
     "decoder": METAL_COLORS["silver"],
@@ -3866,16 +3854,13 @@ type_to_metal = {
 }
 node_color_hex = [type_to_metal[node_types[n]] for n in nodes_sorted]
 node_color_rgba = [to_rgba(c) for c in node_color_hex]
-
 init_pos = {n: np.random.RandomState(hash(n) & 0xFFFFFFFF).rand(3) - 0.5 for n in nodes_sorted}
 pos_3d = nx.spring_layout(G, dim=3, pos=init_pos, k=SPRING_K, iterations=SPRING_ITERS, seed=42)
 for k in pos_3d:
     pos_3d[k] = np.array(pos_3d[k], dtype=float) * FINAL_SCALE
-
 xs = np.array([pos_3d[n][0] for n in nodes_sorted], dtype=float)
 ys = np.array([pos_3d[n][1] for n in nodes_sorted], dtype=float)
 zs = np.array([pos_3d[n][2] for n in nodes_sorted], dtype=float)
-
 fig = plt.figure(figsize=(14, 11))
 fig.patch.set_facecolor("black")     
 ax = fig.add_subplot(111, projection="3d")
@@ -3894,7 +3879,6 @@ except Exception:
         ax.w_zaxis.set_pane_color((0, 0, 0, 1))
     except Exception:
         pass
-
 ax.set_xticks([]); ax.set_yticks([]); ax.set_zticks([])
 ax.grid(False)
 ax._axis3don = False
@@ -3933,7 +3917,6 @@ for i, n in enumerate(nodes_sorted):
     norm = np.linalg.norm(vec) + 1e-6
     offset = (vec / norm) * 0.25
     ax.text(x + offset[0], y + offset[1], z + offset[2], n, color="white", fontsize=7, zorder=300)
-
 legend_handles = [
     Patch(facecolor=METAL_COLORS["gold"], edgecolor="white", label="encoder"),
     Patch(facecolor=METAL_COLORS["silver"], edgecolor="white", label="decoder"),
@@ -3943,10 +3926,8 @@ legend_handles = [
 leg = ax.legend(handles=legend_handles, loc="upper left", facecolor="dimgray", framealpha=0.8, labelcolor="white")
 for text in leg.get_texts():
     text.set_color("white")
-
 data_bubble_pos = np.array([np.mean(xs), np.max(ys) + 6.0, np.mean(zs)])
 data_text = ax.text(*data_bubble_pos, "DATA\nStep 0", color=METAL_COLORS["gold"], fontsize=12, fontweight="bold", ha="center", zorder=500)
-
 def get_active_indices_from_event(frame: int):
     ev = events[frame % len(events)]
     idxs = []
@@ -3967,30 +3948,23 @@ def get_active_indices_from_event(frame: int):
                         if ii not in idxs:
                             idxs.append(ii)
     return idxs
-
 N = len(nodes_sorted)
 TOTAL_SPARKLES = N * SPARKLES_PER_NODE
 particle_node_idx = np.repeat(np.arange(N, dtype=int), SPARKLES_PER_NODE)
-
 rng = np.random.RandomState(12345)
 particle_dirs = rng.normal(size=(TOTAL_SPARKLES, 3))
 norms = np.linalg.norm(particle_dirs, axis=1) + 1e-12
 particle_dirs /= norms[:, None]
 particle_scale = rng.rand(TOTAL_SPARKLES) * 0.9 + 0.1
-
 spark_x = np.repeat(xs, SPARKLES_PER_NODE).astype(float)
 spark_y = np.repeat(ys, SPARKLES_PER_NODE).astype(float)
 spark_z = np.repeat(zs, SPARKLES_PER_NODE).astype(float)
 spark_sizes = np.zeros(TOTAL_SPARKLES, dtype=float)
 spark_rgba = np.zeros((TOTAL_SPARKLES, 4), dtype=float)
-
 node_spark_timers = np.zeros(N, dtype=int)
 node_enlarge_timers = np.zeros(N, dtype=int)
-
 spark_scatter = ax.scatter(spark_x, spark_y, spark_z, s=spark_sizes, c=spark_rgba, depthshade=True, zorder=600)
-
 def activate_node(node_idx):
-    """Activate node: sparkle + enlarge"""
     if node_idx is None:
         return
     start = node_idx * SPARKLES_PER_NODE
@@ -4013,25 +3987,20 @@ def update(frame):
     elev = 18
     azim = (frame * 0.8) % 360
     ax.view_init(elev=elev, azim=azim)
-
     phases = np.linspace(0, 2 * np.pi, N, endpoint=False)
     base_sizes = BASE_SIZE + GLOBAL_PULSE_AMPL * np.sin(frame / 12.0 + phases)
-
     active_idxs = get_active_indices_from_event(frame)
     for idx in active_idxs:
         activate_node(idx)
-
     sizes = base_sizes.copy()
     if node_enlarge_timers.sum() > 0:
         frac = node_enlarge_timers.astype(float) / max(1, NODE_ENLARGE_DURATION)
         sizes += NODE_ENLARGE_AMPL * frac
-
     try:
         sc_nodes.set_sizes(sizes)
     except Exception:
         # fallback to private attr if needed
         sc_nodes._sizes = sizes
-
     for li in range(HALO_LAYERS):
         layer_sizes = sizes * HALO_SCALES[li]
         try:
@@ -4054,7 +4023,6 @@ def update(frame):
                 halo_scatters[li].set_facecolor(layer_rgba)
             except Exception:
                 pass
-
     facecolors = np.array([list(to_rgba(c)) for c in node_color_hex])
     for idx in range(N):
         if node_enlarge_timers[idx] > 0:
@@ -4066,35 +4034,29 @@ def update(frame):
             sc_nodes._facecolor3d = facecolors
         except Exception:
             pass
-
     edge_alpha = 0.30 + 0.15 * math.sin(frame / 18.0)
     for line in edge_lines:
         line.set_alpha(edge_alpha)
     for adot in edge_arrows:
         adot.set_alpha(0.6 + 0.2 * math.sin(frame / 10.0))
-
     data_text.set_text(f"DATA\nStep {frame}")
-
     if TOTAL_SPARKLES > 0:
         node_life = node_spark_timers.astype(float) / max(1, SPARKLE_DURATION)
         life_p = node_life[particle_node_idx]
         travel_frac = (1.0 - life_p)
         radii = travel_frac * SPARKLE_MAX_RADIUS * (0.4 + 1.6 * particle_scale)
-
         node_pos_repeated_x = np.repeat(xs, SPARKLES_PER_NODE)
         node_pos_repeated_y = np.repeat(ys, SPARKLES_PER_NODE)
         node_pos_repeated_z = np.repeat(zs, SPARKLES_PER_NODE)
         spark_x[:] = node_pos_repeated_x + particle_dirs[:, 0] * radii
         spark_y[:] = node_pos_repeated_y + particle_dirs[:, 1] * radii
         spark_z[:] = node_pos_repeated_z + particle_dirs[:, 2] * radii
-
         spark_sizes[:] = SPARKLE_BASE_SIZE * (0.6 + (1.0 - life_p) * 4.0) * (0.6 + 0.8 * particle_scale)
         alphas = (life_p ** 1.2) * SPARKLE_PEAK_ALPHA * (0.5 + 0.5 * particle_scale)
         node_base_rgba = np.repeat(np.array(node_color_rgba), SPARKLES_PER_NODE, axis=0)
         mix_white = 0.85
         spark_rgba[:, 0:3] = mix_white * 1.0 + (1.0 - mix_white) * node_base_rgba[:, 0:3]
         spark_rgba[:, 3] = alphas
-
         try:
             spark_scatter._offsets3d = (spark_x, spark_y, spark_z)
             spark_scatter._sizes = spark_sizes
@@ -4107,21 +4069,23 @@ def update(frame):
                 spark_scatter.set_facecolor(spark_rgba)
             except Exception:
                 pass
-
     node_spark_timers[:] = np.maximum(0, node_spark_timers - 1)
     node_enlarge_timers[:] = np.maximum(0, node_enlarge_timers - 1)
-
     artists = [sc_nodes, data_text, spark_scatter] + halo_scatters + edge_lines + edge_arrows
     return artists
-
 anim = FuncAnimation(fig, update, frames=FRAMES, interval=1000 / FPS, blit=False)
-
 saved = False
 try:
     writer = FFMpegWriter(fps=FPS, metadata={"artist": "magic_viz"}, bitrate=5000)
     anim.save(OUT_VIDEO, writer=writer)
     print(f"[INFO] Saved animation to {OUT_VIDEO}")
     saved = True
+    try:
+        if os.path.exists(LOG_FILE):
+            os.remove(LOG_FILE)
+            print(f"[INFO] Deleted log file {LOG_FILE}")
+    except Exception as _del_err:
+        print(f"[WARNING] Could not delete log file {LOG_FILE}: {_del_err}")
 except Exception as e:
     print(f"[WARNING] Could not save MP4 with ffmpeg writer: {e}")
     try:
@@ -4131,12 +4095,10 @@ except Exception as e:
         saved = True
     except Exception as e2:
         print(f"[ERROR] Fallback snapshot save failed: {e2}")
-
 #try:
 #    plt.show()
 #except Exception:
 #    pass
-
 if not saved:
     print("[INFO] Visualization ran but no files were written (ffmpeg or file write issues).")
 else:
@@ -4348,7 +4310,6 @@ def save_full_model_reliably(model: nn.Module, path: str, optimizer: Optional[to
             original_device = torch.device("cpu")
     except Exception:
         original_device = torch.device("cpu")
-
     try:
         moved = False
         cpu_model = model
@@ -4358,7 +4319,6 @@ def save_full_model_reliably(model: nn.Module, path: str, optimizer: Optional[to
                 moved = True
             except Exception as e:
                 print("[Runner][WARN] Could not move model to CPU before saving:", e)
-
         out = {"model_state_dict": cpu_model.state_dict()}
         if optimizer is not None:
             try:
@@ -4367,12 +4327,10 @@ def save_full_model_reliably(model: nn.Module, path: str, optimizer: Optional[to
                 print("[Runner][WARN] Could not capture optimizer state:", e)
         if extra:
             out["extra"] = extra
-
         tmp = path + ".tmp"
         torch.save(out, tmp)
         os.replace(tmp, path)
         print("[Runner] Saved full MAGIC model checkpoint:", path)
-
         if moved:
             try:
                 model.to(original_device)
@@ -4786,7 +4744,6 @@ class MagicTrainer:
     def safe_tokenize(self, tokenizer, texts: List[str], max_length: Optional[int] = None,
                       pad_to_multiple_of: Optional[int] = None):
         texts = [str(t) for t in texts]
-
         if callable(tokenizer):
             try:
                 out = tokenizer(
@@ -4824,31 +4781,23 @@ class MagicTrainer:
                         }
                 except Exception:
                     pass
-
         ids_list = []
-
         for t in texts:
             done = False
-
             if hasattr(tokenizer, "encode"):
                 try:
                     enc = tokenizer.encode(t)
-
                     if isinstance(enc, dict) and "input_ids" in enc:
                         seq = list(map(int, enc["input_ids"]))
                     else:
                         seq = list(map(int, enc))
-
                     ids_list.append(seq)
                     done = True
-
                 except Exception:
                     pass
-
             if not done and callable(tokenizer):
                 try:
                     out = tokenizer(t)
-
                     if isinstance(out, dict) and "input_ids" in out:
                         seq = list(map(int, out["input_ids"]))
                     elif isinstance(out, torch.Tensor):
@@ -4857,39 +4806,29 @@ class MagicTrainer:
                         seq = list(out)
                     else:
                         seq = []
-
                     ids_list.append(seq)
                     done = True
-
                 except Exception:
                     pass
-
             if not done:
                 toks = t.split()
                 seq = [abs(hash(tok)) % 30000 for tok in toks]
                 ids_list.append(seq)
-
         maxlen = max((len(s) for s in ids_list), default=0)
-
         if max_length:
             maxlen = min(maxlen, max_length)
-
         if pad_to_multiple_of and maxlen % pad_to_multiple_of != 0:
             m = pad_to_multiple_of
             maxlen = ((maxlen // m) + 1) * m
-
         pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
-
         input_ids = torch.full((len(ids_list), maxlen), pad_id, dtype=torch.long)
         attention_mask = torch.zeros_like(input_ids)
-
         for i, seq in enumerate(ids_list):
             seq_trim = seq[:maxlen]
             if seq_trim:
                 seq_tensor = torch.tensor(seq_trim, dtype=torch.long)
                 input_ids[i, :len(seq_trim)] = seq_tensor
                 attention_mask[i, :len(seq_trim)] = 1
-
         return {"input_ids": input_ids, "attention_mask": attention_mask}
 
     def _env_snapshot(self) -> Dict[str, Any]:
@@ -4938,9 +4877,7 @@ class MagicTrainer:
     def _init_ddp(self) -> bool:
         if not getattr(self, "use_ddp", False):
             return False
-
         env = os.environ
-
         def _int_env(name, default):
             v = env.get(name, None)
             if v is None:
@@ -4949,11 +4886,9 @@ class MagicTrainer:
                 return int(v)
             except Exception:
                 return default
-
         world_size = _int_env("WORLD_SIZE", int(getattr(self, "world_size", 1) or 1))
         rank = _int_env("RANK", _int_env("NODE_RANK", int(getattr(self, "rank", 0) or 0)))
         local_rank = _int_env("LOCAL_RANK", rank)
-
         init_method = getattr(self, "ddp_init_method", None) or env.get("INIT_METHOD", None)
         if init_method is None:
             master_addr = env.get("MASTER_ADDR", None)
@@ -4962,9 +4897,7 @@ class MagicTrainer:
                 init_method = f"tcp://{master_addr}:{master_port}"
             else:
                 init_method = "env://"
-
         backend = getattr(self, "ddp_backend", None) or ("nccl" if torch.cuda.is_available() else "gloo")
-
         try:
             if init_method.startswith("env://"):
                 dist.init_process_group(backend=backend, init_method=init_method)  # type: ignore
@@ -4977,7 +4910,6 @@ class MagicTrainer:
         except Exception as e:
             print("[Runner][WARN] dist.init_process_group failed:", e)
             return False
-
         try:
             if torch.cuda.is_available():
                 try:
@@ -4989,7 +4921,6 @@ class MagicTrainer:
                 else:
                     if getattr(self.device, "index", None) is None:
                         self.device = torch.device(f"cuda:{lr}")
-
                 try:
                     torch.cuda.set_device(self.device)
                 except Exception:
@@ -4999,12 +4930,10 @@ class MagicTrainer:
         except Exception as e:
             print("[Runner][WARN] failed to set device for DDP:", e)
             self.device = torch.device("cpu")
-
         try:
             self.model.to(self.device)
         except Exception as e:
             print("[Runner][WARN] model.to(device) failed:", e)
-
         try:
             if self.device.type == "cuda":
                 dev_index = getattr(self.device, "index", None)
@@ -5028,7 +4957,6 @@ class MagicTrainer:
             except Exception:
                 pass
             return False
-
         print(
             "[Runner][DDP] Initialized process group (backend=%s, world_size=%d, rank=%d, local_rank=%d) and wrapped model." % (
             backend, world_size, rank, local_rank))
@@ -5056,15 +4984,12 @@ class MagicTrainer:
                       preserve_model: bool = True):
         if num_iter <= 0:
             raise ValueError("num_iter must be > 0")
-
         print("[Runner] Starting LR range test...")
         device = getattr(self, "device", torch.device("cpu"))
-
         try:
             opt_state = copy.deepcopy(optimizer.state_dict())
         except Exception:
             opt_state = optimizer.state_dict()
-
         model_state = None
         if preserve_model:
             try:
@@ -5072,21 +4997,16 @@ class MagicTrainer:
                                for k, v in self.model.state_dict().items()}
             except Exception as e:
                 print("[Runner][WARN] Could not preserve full model state:", e)
-
         for g in optimizer.param_groups:
             g["lr"] = float(start_lr)
-
         lr_mult = (float(end_lr) / float(start_lr)) ** (1.0 / max(1, num_iter - 1))
-
         logs = []
         best_loss = float("inf")
         best_lr = start_lr
         smoothed_loss = 0.0
         avg_grad_norm = None
-
         use_amp = bool(getattr(self, "use_amp", False))
         scaler = torch.cuda.amp.GradScaler(enabled=(use_amp and torch.cuda.is_available()))
-
         def _parse_batch(batch):
             inp, tgt = None, None
             try:
@@ -5127,7 +5047,6 @@ class MagicTrainer:
             except Exception:
                 inp = batch
                 tgt = None
-
             def _to_tensor(x):
                 if x is None: return None
                 if torch.is_tensor(x): return x.to(device)
@@ -5140,7 +5059,6 @@ class MagicTrainer:
                     return torch.tensor(x).to(device)
                 except Exception:
                     return x
-
             if isinstance(inp, dict):
                 inp2 = {}
                 for k, v in inp.items():
@@ -5151,15 +5069,12 @@ class MagicTrainer:
                 inp = inp2
             else:
                 inp = _to_tensor(inp)
-
             tgt = _to_tensor(tgt)
             return inp, tgt
-
         data_iter = iter(train_loader)
         iters = 0
         model_was_training = self.model.training
         self.model.train()
-
         try:
             while iters < num_iter:
                 try:
@@ -5167,10 +5082,8 @@ class MagicTrainer:
                 except StopIteration:
                     data_iter = iter(train_loader)
                     batch = next(data_iter)
-
                 inp, tgt = _parse_batch(batch)
                 optimizer.zero_grad()
-
                 with torch.cuda.amp.autocast(enabled=(use_amp and torch.cuda.is_available())):
                     try:
                         if isinstance(inp, dict):
@@ -5180,7 +5093,6 @@ class MagicTrainer:
                     except Exception as e:
                         print("[Runner][WARN] LR finder: model forward failed:", e)
                         break
-
                     logits = None
                     if isinstance(out, dict):
                         logits = out.get("logits") or out.get("last_hidden_state") or out.get("predictions")
@@ -5188,11 +5100,9 @@ class MagicTrainer:
                         logits = out
                     elif isinstance(out, (list, tuple)) and len(out) > 0 and torch.is_tensor(out[0]):
                         logits = out[0]
-
                 if logits is None:
                     print("[Runner][WARN] LR finder could not compute logits; aborting.")
                     break
-
                 try:
                     if tgt is None:
                         loss = logits.abs().mean()
@@ -5204,11 +5114,9 @@ class MagicTrainer:
                 except Exception as e:
                     print("[Runner][WARN] LR finder cannot compute loss; aborting:", e)
                     break
-
                 clip_value = max_grad_norm
                 if clip_value is None and getattr(self, "adaptive_grad_clipping", False):
                     clip_value = float(getattr(self, "adaptive_clip_start", 1.0))
-
                 try:
                     if use_amp and torch.cuda.is_available():
                         scaler.scale(loss).backward()
@@ -5222,7 +5130,6 @@ class MagicTrainer:
                 except Exception as e:
                     print("[Runner][WARN] LR finder backward/step failed:", e)
                     break
-
                 try:
                     if total_norm is None:
                         norms = [p.grad.detach().float().norm(2).item() for p in self.model.parameters() if
@@ -5232,41 +5139,32 @@ class MagicTrainer:
                         avg_grad_norm = float(total_norm)
                 except Exception:
                     avg_grad_norm = None
-
                 try:
                     current_lr = float(optimizer.param_groups[0].get("lr", start_lr))
                 except Exception:
                     current_lr = start_lr
-
                 cur_loss = float(loss.detach().cpu().item())
                 smoothed_loss = smooth_beta * smoothed_loss + (1 - smooth_beta) * cur_loss
                 debias = 1.0 - (smooth_beta ** (iters + 1))
                 smoothed_loss_unbiased = smoothed_loss / max(1e-12, debias)
-
                 logs.append({"lr": current_lr,
                              "loss": cur_loss,
                              "smoothed_loss": float(smoothed_loss_unbiased),
                              "grad_norm": avg_grad_norm})
-
                 if smoothed_loss_unbiased < best_loss:
                     best_loss = smoothed_loss_unbiased
                     best_lr = current_lr
-
                 if smoothed_loss_unbiased > stop_div_factor * best_loss:
                     print(
                         f"[Runner][LR Finder] Loss diverging ({smoothed_loss_unbiased:.4g} > {stop_div_factor} * best {best_loss:.4g}), stopping early.")
                     break
-
                 for g in optimizer.param_groups:
                     g["lr"] = float(g.get("lr", start_lr) * lr_mult)
-
                 iters += 1
-
             try:
                 optimizer.load_state_dict(opt_state)
             except Exception:
                 for k, v in opt_state.items(): optimizer.state[k] = v
-
             if preserve_model and model_state is not None:
                 try:
                     target_sd = self.model.state_dict()
@@ -5276,13 +5174,11 @@ class MagicTrainer:
                     self.model.load_state_dict(target_sd, strict=False)
                 except Exception as e:
                     print("[Runner][WARN] Could not restore model state:", e)
-
         finally:
             try:
                 self.model.train(model_was_training)
             except Exception:
                 pass
-
         suggested_lr_min, suggested_lr_steep = None, None
         try:
             if logs:
@@ -5299,18 +5195,14 @@ class MagicTrainer:
         except Exception:
             suggested_lr_min = best_lr
             suggested_lr_steep = best_lr
-
         print(f"[Runner] LR range test complete. best_smoothed_loss={best_loss:.6g}, "
               f"suggested_lr_min={suggested_lr_min}, suggested_lr_steep={suggested_lr_steep}")
-
         suggested = {"suggested_lr_min": suggested_lr_min,
                      "suggested_lr_steep": suggested_lr_steep,
                      "best_loss": best_loss}
-
         return logs, suggested
 
     def auto_tune_batch_size_fn(self, sample_batch_fn, max_trials=6, grow=True):
-
         bs = self.batch_size
         if not torch.cuda.is_available():
             return bs
@@ -5470,14 +5362,11 @@ class MagicTrainer:
                     logits = logits.squeeze(1) if logits.size(1) == 1 else logits[:, -1, :]
                 logits_list.append(logits.cpu())
                 labels_list.append(yb.cpu())
-
         if not logits_list:
             print("[Runner] Calibration skipped: no logits collected from val_loader.")
             return None
-
         logits_all = torch.cat(logits_list, dim=0).to(device)
         labels_all = torch.cat(labels_list, dim=0).to(device)
-
         temp_scaler = self._TempScaler().to(device)
         optimizer = torch.optim.LBFGS([temp_scaler.log_temp], max_iter=max_iter, lr=0.1)
 
@@ -5491,7 +5380,6 @@ class MagicTrainer:
             else:
                 loss.backward()
             return loss
-
         try:
             if use_amp:
                 scaler.step(optimizer, closure)
@@ -5513,10 +5401,8 @@ class MagicTrainer:
                 else:
                     loss.backward()
                     optim2.step(closure)
-
         final_temp = float(torch.exp(temp_scaler.log_temp).item())
         print(f"[Runner] Temperature scaling complete. Learned temperature={final_temp:.4f}")
-
         try:
             self._atomic_json_save(
                 {"temperature": final_temp},
@@ -5524,24 +5410,19 @@ class MagicTrainer:
             )
         except Exception as e:
             print(f"[Runner][WARN] Failed to save temperature JSON: {e}")
-
         return final_temp
 
     def save_sharded_checkpoint(self, state_dict: Dict[str, Any], prefix: str, shard_size_mb: int = 512,
                                 upload_cfg: Optional[dict] = None):
-
         shard_dir = os.path.join(self.ckpt_dir, prefix)
         os.makedirs(shard_dir, exist_ok=True)
-
         keys = list(state_dict.keys())
         shards = []
         cur_shard = {}
         cur_bytes = 0
         max_bytes = shard_size_mb * 1024 * 1024
-
         for k in keys:
             v = state_dict[k]
-
             if isinstance(v, torch.Tensor):
                 size_bytes = v.element_size() * v.nelement()
             else:
@@ -5553,7 +5434,6 @@ class MagicTrainer:
                     os.unlink(tmp.name)
                 except Exception:
                     size_bytes = 0
-
             if cur_bytes + size_bytes > max_bytes and cur_shard:
                 shard_path = os.path.join(shard_dir, f"{prefix}_shard_{len(shards)}.pt")
                 torch.save({kk: (vv.cpu() if isinstance(vv, torch.Tensor) else vv)
@@ -5561,16 +5441,13 @@ class MagicTrainer:
                 shards.append(shard_path)
                 cur_shard = {}
                 cur_bytes = 0
-
             cur_shard[k] = v
             cur_bytes += size_bytes
-
         if cur_shard:
             shard_path = os.path.join(shard_dir, f"{prefix}_shard_{len(shards)}.pt")
             torch.save({kk: (vv.cpu() if isinstance(vv, torch.Tensor) else vv)
                         for kk, vv in cur_shard.items()}, shard_path)
             shards.append(shard_path)
-
         manifest = {
             "shards": [os.path.basename(s) for s in shards],
             "prefix": prefix,
@@ -5581,7 +5458,6 @@ class MagicTrainer:
             self._atomic_json_save(manifest, manifest_path)
         except Exception:
             pass
-
         if upload_cfg:
             if "s3" in upload_cfg:
                 try:
@@ -5592,7 +5468,6 @@ class MagicTrainer:
                     print("[Runner] Uploaded shards to S3.")
                 except Exception as e:
                     print("[Runner][WARN] S3 upload failed:", e)
-
             if "gcs" in upload_cfg:
                 try:
                     client = storage.Client()
@@ -5603,7 +5478,6 @@ class MagicTrainer:
                     print("[Runner] Uploaded shards to GCS.")
                 except Exception as e:
                     print("[Runner][WARN] GCS upload failed:", e)
-
         return shards, manifest_path
 
     def write_detailed_eval(self, eval_examples: List[Dict[str, Any]], filename: Optional[str] = None):
@@ -5713,10 +5587,8 @@ class MagicTrainer:
             "meta": {},
             "raw": None
         }
-
         map_loc = map_location or ("cuda:0" if torch.cuda.is_available() else "cpu")
         ckpt: Any = None
-
         try:
             if str(path).endswith(".safetensors"):
                 try:
@@ -5730,12 +5602,9 @@ class MagicTrainer:
         except Exception as e:
             print("[Runner][WARN] checkpoint load failed:", e)
             raise
-
         res["raw"] = ckpt
-
         model_keys = ["model_state_dict", "model_state", "state_dict", "model"]
         model_sd: Optional[Dict[str, torch.Tensor]] = None
-
         if isinstance(ckpt, dict):
             for k in model_keys:
                 if k in ckpt:
@@ -5743,7 +5612,6 @@ class MagicTrainer:
                     break
             if model_sd is None and all(isinstance(v, torch.Tensor) for v in ckpt.values()):
                 model_sd = ckpt
-
         if model_sd is None:
             print("[Runner][WARN] Could not find model state_dict in checkpoint (keys: {}).".format(
                 list(ckpt.keys()) if isinstance(ckpt, dict) else "non-dict"
@@ -5752,7 +5620,6 @@ class MagicTrainer:
             if strip_ddp_prefix:
                 model_sd = {k[len("module."):]: v if k.startswith("module.") else v
                             for k, v in model_sd.items()}
-
             try:
                 current_state = self.model.state_dict()
                 if strict:
@@ -5799,7 +5666,6 @@ class MagicTrainer:
 
         if load_optimizer and isinstance(ckpt, dict):
             res["optimizer_state"] = ckpt.get("optimizer_state_dict", ckpt.get("optimizer"))
-
         if isinstance(ckpt, dict):
             for k in ("input_proj_state", "input_proj", "input_proj_state_dict"):
                 if k in ckpt:
@@ -5809,7 +5675,6 @@ class MagicTrainer:
                 if k in ckpt:
                     res["lm_head_state"] = ckpt[k]
                     break
-
         tok_loaded = False
         if load_tokenizer and isinstance(ckpt, dict):
             try:
@@ -5830,28 +5695,23 @@ class MagicTrainer:
                         tok_loaded = True
             except Exception:
                 pass
-
         res["tokenizer_loaded"] = tok_loaded
         if tok_loaded:
             self.tokenizer = getattr(self.model, "tokenizer", self.tokenizer)
-
         if isinstance(ckpt, dict):
             for mk in ("meta", "manifest", "config"):
                 if mk in ckpt:
                     res["meta"][mk] = ckpt[mk]
-
         try:
             self._atomic_json_save(res, os.path.join(self.ckpt_dir, "pretrained_load_report.json"))
         except Exception:
             pass
-
         return res
 
     def _apply_pretrained_states(self, ckpt_report: Dict[str, Any], *, input_proj=None, lm_head=None):
         if not isinstance(ckpt_report, dict):
             return {"applied": False, "errors": ["invalid_report"]}
         applied = {"input_proj": False, "lm_head": False, "copied": []}
-
         try:
             s_inp = ckpt_report.get("input_proj_state")
             if s_inp is not None and input_proj is not None:
@@ -5887,7 +5747,6 @@ class MagicTrainer:
                     applied.setdefault("errors", []).append(f"input_proj_apply_error:{e}")
         except Exception:
             pass
-
         try:
             s_lm = ckpt_report.get("lm_head_state")
             if s_lm is not None and lm_head is not None:
@@ -5908,13 +5767,11 @@ class MagicTrainer:
                     applied.setdefault("errors", []).append(f"lm_head_apply_error:{e}")
         except Exception:
             pass
-
         try:
             if ckpt_report.get("tokenizer_loaded"):
                 self.tokenizer = getattr(self.model, "tokenizer", self.tokenizer)
         except Exception:
             pass
-
         return applied
 
     def _maybe_load_optimizer_state(self, ckpt_report: Dict[str, Any], optimizer: torch.optim.Optimizer):
@@ -5940,6 +5797,38 @@ class MagicTrainer:
                 pass
             return {"loaded": False, "error": str(e)}
 
+    def _training_config_from_runcfg(self):
+        tr_cfg = self.run_cfg.get("training", {}) or {}
+        return {
+            "epochs": int(tr_cfg.get("epochs", self.epochs)),
+            "batch_size": int(tr_cfg.get("batch_size", self.batch_size)),
+            "lr": float(tr_cfg.get("lr", self.lr)),
+            "weight_decay": float(tr_cfg.get("weight_decay", self.weight_decay)),
+            "grad_accum_steps": int(tr_cfg.get("grad_accum_steps", self.grad_accum)),
+            "max_sequence_length": int(tr_cfg.get("max_sequence_length", self.max_seq_len)),
+            "mixed_precision": bool(tr_cfg.get("mixed_precision", self.use_amp)),
+            "adaptive_grad_clipping": bool(tr_cfg.get("adaptive_grad_clipping", self.adaptive_grad_clipping)),
+            "adaptive_clip_start": float(tr_cfg.get("adaptive_clip_start", self.adaptive_clip_start)),
+            "early_stop_patience": int(tr_cfg.get("early_stop_patience", self.early_stop_patience)),
+            "save_freq": int(tr_cfg.get("save_freq", self.save_freq)),
+            "detailed_eval_jsonl": bool(tr_cfg.get("detailed_eval_jsonl", self.detailed_eval_jsonl)),
+            "lr_finder": bool(tr_cfg.get("lr_finder", self.do_lr_finder)),
+            "lr_finder_cfg": tr_cfg.get("lr_finder_cfg", self.lr_finder_cfg),
+            "enable_grad_checkpointing": bool(tr_cfg.get("enable_grad_checkpointing", self.enable_grad_checkpointing)),
+            "checkpoint_module_names": tr_cfg.get("checkpoint_module_names", self.checkpoint_module_names),
+            "auto_tune_batch_size": bool(tr_cfg.get("auto_tune_batch_size", self.auto_tune_batch_size)),
+            "seed": int(tr_cfg.get("seed", self.run_seed)) if tr_cfg.get("seed", None) is not None else self.run_seed,
+            "device": str(getattr(self, "device", "cpu")),
+            "use_ddp": bool(tr_cfg.get("ddp", {}).get("use_ddp", self.use_ddp)),
+            "ddp_backend": tr_cfg.get("ddp", {}).get("backend", self.ddp_backend),
+            "ddp_init_method": tr_cfg.get("ddp", {}).get("init_method", self.ddp_init_method),
+            "world_size": tr_cfg.get("ddp", {}).get("world_size", self.world_size),
+            "rank": tr_cfg.get("ddp", {}).get("rank", self.rank),
+            "save_shards": bool(tr_cfg.get("shard_checkpoints", self.save_shards)),
+            "shard_size_mb": int(tr_cfg.get("checkpoint_shard_size_mb", self.shard_size_mb)),
+            "upload_cfg": tr_cfg.get("upload_checkpoints", self.upload_cfg),
+        }
+
     def run(self):
         if self.torch_compile:
             try:
@@ -5948,13 +5837,11 @@ class MagicTrainer:
                     print("[Runner] torch.compile applied.")
             except Exception as e:
                 print("[Runner][WARN] torch.compile failed:", e)
-
         try:
             env_snap = {"device": str(self.device), "torch_version": torch.__version__}
             self._atomic_json_save(env_snap, os.path.join(self.ckpt_dir, "env_snapshot.json"))
         except Exception:
             pass
-
         if getattr(self, "tokenizer", None) is None:
             try:
                 tok = getattr(self.model, "tokenizer", None)
@@ -5966,9 +5853,13 @@ class MagicTrainer:
                         MagicTokenizerCls = None
                     if MagicTokenizerCls is not None:
                         try:
-                            tok = MagicTokenizerCls(transformer=getattr(self.model, "transformer", None),
-                                                    cfg=getattr(self, "tokenizer_cfg", None))
-                            print("[Runner] Constructed MagicTokenizer fallback and attached to trainer.")
+                            tok = MagicTokenizerCls(
+                                transformer=getattr(self.model, "transformer", None),
+                                cfg=getattr(self, "tokenizer_cfg", None) or {
+                                    "embed_dim": getattr(self, "embed_dim", None)
+                                }
+                            )
+                            print("[Runner] Constructed MagicTokenizer fallback and attached.")
                         except Exception:
                             tok = None
                 if tok is not None:
@@ -5983,10 +5874,9 @@ class MagicTrainer:
                         pass
             except Exception:
                 pass
-
         if self.pretrained_ckpt_path:
             try:
-                print(f"[Runner] Loading pretrained checkpoint for finetune: {self.pretrained_ckpt_path}")
+                print(f"[Runner] Loading pretrained: {self.pretrained_ckpt_path}")
                 self.pretrained_load_report = self.load_checkpoint_for_finetune(
                     self.pretrained_ckpt_path,
                     load_optimizer=self.pretrained_resume_optimizer,
@@ -5996,125 +5886,115 @@ class MagicTrainer:
                     ignore_mismatched=self.pretrained_ignore_mismatched,
                     load_tokenizer=self.pretrained_load_tokenizer,
                 )
-                print("[Runner] Pretrained load report saved to:",
-                      os.path.join(self.ckpt_dir, "pretrained_load_report.json"))
+                print("[Runner] Pretrained load report saved.")
             except Exception as e:
-                print("[Runner][WARN] Pretrained checkpoint load failed:", e)
-
+                print("[Runner][WARN] Pretrained load failed:", e)
         if self.run_smoke_test:
             try:
                 if hasattr(self, "_smoke_test"):
                     self._smoke_test()
             except Exception as e:
                 print("[Runner][WARN] smoke test failed:", e)
-
         if self.enable_grad_checkpointing:
             try:
                 self.enable_gradient_checkpointing_if_possible()
             except Exception:
                 pass
-
-        def is_text_array(x):
+        def is_file_path(x):
             try:
-                if x is None:
-                    return False
-                if isinstance(x, list) and x and all(isinstance(s, str) for s in x):
-                    return True
-                arr = np.asarray(x)
-                if arr.dtype.kind in ("U", "S", "O"):
-                    sample = arr.flatten()[: min(len(arr.flatten()), 20)]
-                    nstr = sum(1 for s in sample if isinstance(s, str))
-                    return nstr >= max(1, len(sample) // 2)
-                return False
+                return isinstance(x, str) and os.path.isfile(x)
             except Exception:
                 return False
-
-        text_mode_input = is_text_array(self.X) or (
-                    hasattr(self.X, "columns") and ("text" in getattr(self.X, "columns", [])))
-
-        y_is_str_like = False
-        unique_labels = None
+        sample_x = None
+        sample_y = None
         try:
-            y_arr = np.asarray(self.y)
-            if y_arr.dtype.kind in {"U", "S", "O"}:
-                y_is_str_like = True
-            if self.y is not None:
-                unique_labels = np.unique(y_arr)
+            if self.X is not None and len(self.X) > 0:
+                sample_x = self.X[0]
+            if self.y is not None and len(self.y) > 0:
+                sample_y = self.y[0]
         except Exception:
-            y_arr = None
-
-        many_unique = False
-        if unique_labels is not None:
-            many_unique = len(unique_labels) > self.max_label_threshold
-
-        if text_mode_input and not (y_is_str_like or many_unique):
-            return self._train_text_mode()
-
-        try:
-            X_proc, y_enc, preprocessors = preprocess_tabular(self.X, self.y)
-        except Exception as e:
-            raise RuntimeError("preprocess_tabular failed: " + str(e))
-        self.preprocessors = preprocessors
-        saved_paths = save_preprocessors(preprocessors, self.ckpt_dir)
-        print("[Runner] Saved preprocessors to:", saved_paths)
-
-        X_proc = np.asarray(X_proc)
-        y_enc = np.asarray(y_enc)
-        n = X_proc.shape[0]
-        if n <= 1:
-            raise RuntimeError("Not enough samples for train/val/test split")
-
-        unique_labels = np.unique(y_enc)
-        num_labels = len(unique_labels)
-
-        use_sequence_targets = False
-        if (y_is_str_like or many_unique) and self.tokenizer is not None:
-            use_sequence_targets = True
-        elif (y_is_str_like or many_unique) and self.tokenizer is None:
-            raise RuntimeError(f"Labels are high-cardinality ({num_labels}) or string typed but no tokenizer found.")
-
-        idx = np.arange(n)
-        np.random.shuffle(idx)
-        train_cut = int(0.7 * n)
-        val_cut = int(0.85 * n)
-        train_idx, val_idx, test_idx = idx[:train_cut], idx[train_cut:val_cut], idx[val_cut:]
-        X_train_np, X_val_np, X_test_np = X_proc[train_idx], X_proc[val_idx], X_proc[test_idx]
-        y_train_arr, y_val_arr, y_test_arr = y_enc[train_idx], y_enc[val_idx], y_enc[test_idx]
-
-        feat_dim = X_proc.shape[1]
-        model_d_model = getattr(self.model, "d_model",
-                                int(getattr(self.mc, "model", {}).get("d_model", 512) if hasattr(self.mc,
-                                                                                                 "model") else 512))
-        input_proj = torch.nn.Linear(feat_dim, model_d_model).to(self.device)
-
-        embed_tokens = None
-        try:
-            dec = getattr(getattr(self.model, "transformer", None), "decoder", None)
-            if dec is not None and hasattr(dec, "embed_tokens"):
-                embed_tokens = dec.embed_tokens
-            else:
-                et = getattr(getattr(self.model, "transformer", None), "embed_tokens", None)
-                if et is not None:
-                    embed_tokens = et
-        except Exception:
-            embed_tokens = None
-
-        if self.auto_tune_batch_size:
+            pass
+        x_is_file = is_file_path(sample_x)
+        y_is_file = is_file_path(sample_y)
+        image_exts = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}
+        audio_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff"}
+        video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+        textdoc_exts = {".txt", ".md", ".rtf"}
+        def modality_for_path(p):
+            if not isinstance(p, str):
+                return None
+            ext = os.path.splitext(p)[1].lower()
+            if ext in image_exts:   return "image"
+            if ext in audio_exts:   return "audio"
+            if ext in video_exts:   return "video"
+            if ext in textdoc_exts: return "textdoc"
+            return "unknown"
+        input_mod = modality_for_path(sample_x) if x_is_file else None
+        target_mod = modality_for_path(sample_y) if y_is_file else None
+        if x_is_file or y_is_file:
+            print(f"[Runner] Detected FILE-BASED dataset. input_mod={input_mod}, target_mod={target_mod}")
+            if input_mod == "image" or target_mod == "image":
+                if hasattr(self, "_train_image_mode"):
+                    return self._train_image_mode()
+                raise RuntimeError("IMAGE dataset detected but _train_image_mode() not implemented.")
+            if input_mod == "audio" or target_mod == "audio":
+                if hasattr(self, "_train_audio_mode"):
+                    return self._train_audio_mode()
+                raise RuntimeError("AUDIO dataset detected but _train_audio_mode() not implemented.")
+            if input_mod == "video" or target_mod == "video":
+                if hasattr(self, "_train_video_mode"):
+                    return self._train_video_mode()
+                raise RuntimeError("VIDEO dataset detected but _train_video_mode() not implemented.")
+            if input_mod == "textdoc" or target_mod == "textdoc":
+                print("[Runner] Treating text documents as raw text strings.")
+        print("[Runner] Dataset treated as TEXT-PAIR supervised data.")
+        if self.tokenizer is None:
+            raise RuntimeError("No tokenizer available for text mode.")
+        tr_cfg = self.run_cfg.get("training", {}) or {}
+        ddp_cfg = tr_cfg.get("ddp", {}) or {}
+        use_ddp = bool(ddp_cfg.get("use_ddp", False))
+        if use_ddp:
             try:
-                def sample_batch_for_probe(bs):
-                    return (torch.randn(bs, feat_dim),)
-
-                if hasattr(self, "auto_tune_batch_size_fn"):
-                    self.auto_tune_batch_size_fn(sample_batch_for_probe, max_trials=6, grow=True)
+                if not torch.distributed.is_initialized():
+                    init_method = ddp_cfg.get("init_method")
+                    backend = ddp_cfg.get("backend", "nccl" if torch.cuda.is_available() else "gloo")
+                    world_size = int(ddp_cfg.get("world_size", 1))
+                    rank = int(ddp_cfg.get("rank", 0))
+                    init_pg = cast(Any, torch.distributed.init_process_group)
+                    init_pg(
+                        backend=backend,
+                        init_method=init_method,
+                        world_size=world_size,
+                        rank=rank
+                    )
+                    print(f"[Runner] DDP initialized backend={backend}")
             except Exception as e:
-                print("[Runner][WARN] auto-tune batch failed:", e)
-
-        if use_sequence_targets:
-            return self._train_seq2seq(X_train_np, y_train_arr, X_val_np, y_val_arr, X_test_np, y_test_arr, input_proj,
-                                       embed_tokens, model_d_model)
-        else:
-            return self._train_tabular(X_train_np, y_train_arr, X_val_np, y_val_arr, X_test_np, y_test_arr, input_proj,
-                                       embed_tokens, model_d_model, unique_labels)
+                print("[Runner][WARN] Failed to init DDP:", e)
+        train_opts = self._training_config_from_runcfg()
+        try:
+            result = self._train_text_mode(
+                train_inputs=list(self.X),
+                train_targets=list(self.y),
+                val_inputs=(list(self.val_X) if self.val_X is not None else None),
+                val_targets=(list(self.val_y) if self.val_y is not None else None),
+                model=self.model,
+                tokenizer=self.tokenizer,
+                magic_config=getattr(self, "mc", None),
+                ckpt_dir=self.ckpt_dir,
+                log_dir=self.log_dir,
+                device=self.device,
+                training_options=train_opts
+            )
+            return result
+        finally:
+            if use_ddp:
+                try:
+                    dist = cast(Any, torch.distributed)
+                    if dist.is_initialized():
+                        dist.barrier()
+                        dist.destroy_process_group()
+                except Exception:
+                    pass
 
     def _dedupe_param_groups(self, param_groups: List[dict]) -> List[dict]:
         seen = set()
@@ -6140,52 +6020,124 @@ class MagicTrainer:
         return new_groups
 
     # noinspection PyArgumentList
-    def _train_text_mode(self):
+    def _train_text_mode(
+            self,
+            train_inputs: List[str],
+            train_targets: List[str],
+            val_inputs: Optional[List[str]] = None,
+            val_targets: Optional[List[str]] = None,
+            model: Optional[Any] = None,
+            tokenizer: Optional[Any] = None,
+            magic_config: Optional[Any] = None,
+            ckpt_dir: Optional[str] = None,
+            log_dir: Optional[str] = None,
+            device: Optional[Union[str, torch.device]] = None,
+            training_options: Optional[Dict[str, Any]] = None,
+    ) -> Optional[None]:
         print("[Runner] Entering text-mode autoregressive LM trainer (creativity penalties enabled).")
-
-        texts = None
+        training_options = training_options or {}
+        model = model or getattr(self, "model", None)
+        tokenizer = tokenizer or getattr(self, "tokenizer", None) or getattr(model, "tokenizer", None)
+        magic_config = magic_config or getattr(self, "mc", None)
+        ckpt_dir = ckpt_dir or getattr(self, "ckpt_dir", "./checkpoints")
+        log_dir = log_dir or getattr(self, "log_dir", ".")
+        device = torch.device(device) if device is not None else getattr(self, "device", torch.device("cpu"))
         try:
-            if hasattr(self, "X") and getattr(self.X, "columns", None) and "text" in getattr(self.X, "columns", []):
-                texts = list(self.X["text"].astype(str).values)
+            self.model = model
+            self.tokenizer = tokenizer
+            self.mc = magic_config or getattr(self, "mc", None)
         except Exception:
             pass
-        if texts is None:
-            try:
-                if hasattr(self, "X") and isinstance(self.X, (list, tuple, np.ndarray)):
-                    texts = list(map(str, self.X))
-            except Exception:
-                texts = None
-
-        if texts is None or len(texts) == 0:
-            raise RuntimeError("Text-mode training requires non-empty text inputs in self.X.")
-
-        tokenizer = getattr(self, "tokenizer", None) or getattr(self.model, "tokenizer", None)
-        if tokenizer is None:
-            raise RuntimeError("Text-mode training requires a tokenizer attached to the runner or model.")
-
-        class TextListDataset(Dataset):
-            def __init__(self, texts):
-                self.texts = list(map(str, texts))
-
-            def __len__(self): return len(self.texts)
-
-            def __getitem__(self, i): return self.texts[i]
-
-        def collate_text_batch(batch_texts):
-            return self.safe_tokenize(tokenizer, batch_texts, max_length=self.max_seq_len)
-
-        split_idx = int(0.98 * len(texts))
-        split_idx = max(1, split_idx)
-        train_texts = texts[:split_idx]
-        val_texts = texts[split_idx:]
-        train_ds = TextListDataset(train_texts)
-        val_ds = TextListDataset(val_texts)
-        train_loader = DataLoader(train_ds, batch_size=self.batch_size, shuffle=True, collate_fn=collate_text_batch)
-        val_loader = DataLoader(val_ds, batch_size=max(1, self.batch_size // 2), shuffle=False,
-                                collate_fn=collate_text_batch)
-
-        print(f"[Runner] LM training: {len(train_ds)} train, {len(val_ds)} val")
-
+        if train_inputs is None or len(train_inputs) == 0:
+            raise RuntimeError("Text-mode training requires non-empty train_inputs.")
+        if train_targets is None or len(train_targets) == 0:
+            print("[Runner][WARN] train_targets empty; defaulting targets = inputs (autoencoding behavior).")
+            train_targets = list(train_inputs)
+        if len(train_inputs) != len(train_targets):
+            raise RuntimeError("train_inputs and train_targets must have the same length.")
+        if val_inputs is None or val_targets is None:
+            split_idx = int(0.98 * len(train_inputs))
+            split_idx = max(1, split_idx)
+            all_inp = list(train_inputs)
+            all_tgt = list(train_targets)
+            train_inp = all_inp[:split_idx]
+            train_tgt = all_tgt[:split_idx]
+            val_inp = all_inp[split_idx:]
+            val_tgt = all_tgt[split_idx:]
+        else:
+            train_inp = list(train_inputs)
+            train_tgt = list(train_targets)
+            val_inp = list(val_inputs)
+            val_tgt = list(val_targets)
+        epochs = int(training_options.get("epochs", getattr(self, "epochs", 5)))
+        batch_size = int(training_options.get("batch_size", getattr(self, "batch_size", 8)))
+        lr = float(training_options.get("lr", getattr(self, "lr", 1e-4)))
+        weight_decay = float(training_options.get("weight_decay", getattr(self, "weight_decay", 1e-4)))
+        grad_accum = int(training_options.get("grad_acc_steps", training_options.get("grad_accum_steps",
+                                                                                     getattr(self, "grad_acc", 1))))
+        max_sequence_length = int(training_options.get("max_sequence_length", getattr(self, "max_seq_len", 512)))
+        mixed_precision = bool(training_options.get("mixed_precision", getattr(self, "use_amp", True)))
+        adaptive_grad_clipping = bool(training_options.get("adaptive_grad_clipping",
+                                                           getattr(self, "adaptive_grad_clipping", True)))
+        adaptive_clip_start = float(training_options.get("adaptive_clip_start",
+                                                         getattr(self, "adaptive_clip_start", 1.0)))
+        early_stop_patience = int(training_options.get("early_stop_patience",
+                                                       getattr(self, "early_stop_patience", 10)))
+        save_freq = int(training_options.get("save_freq", getattr(self, "save_freq", 1)))
+        detailed_eval_jsonl = bool(training_options.get("detailed_eval_jsonl",
+                                                        getattr(self, "detailed_eval_jsonl", True)))
+        lr_finder = bool(training_options.get("lr_finder", getattr(self, "do_lr_finder", False)))
+        lr_finder_cfg = training_options.get("lr_finder_cfg", getattr(self, "lr_finder_cfg", {}))
+        enable_grad_checkpointing = bool(training_options.get("enable_grad_checkpointing",
+                                                              getattr(self, "enable_grad_checkpointing", False)))
+        checkpoint_module_names = training_options.get("checkpoint_module_names",
+                                                       getattr(self, "checkpoint_module_names", []))
+        auto_tune_batch_size = bool(training_options.get("auto_tune_batch_size",
+                                                         getattr(self, "auto_tune_batch_size", False)))
+        creativity_cfg = training_options.get("creativity", {}) if training_options.get("creativity",
+                                                                                        None) is not None else \
+            (self.run_cfg.get("training", {}).get("creativity", {}) if getattr(self, "run_cfg", None) else {})
+        sim_weight = float(creativity_cfg.get("sim_weight", 0.5))
+        mem_penalty_weight = float(creativity_cfg.get("mem_penalty_weight", 1e-2))
+        mem_ce_threshold = float(creativity_cfg.get("mem_ce_threshold", 0.05))
+        use_embedding_sim = bool(creativity_cfg.get("use_embedding_sim", True))
+        ngram_n = int(training_options.get("ngram_n", getattr(self, "ngram_n", 4)))
+        max_gen_len = int(training_options.get("max_gen_len", getattr(self, "max_gen_len", 64)))
+        novelty_lambda_max = float(training_options.get("novelty_lambda_max",
+                                                        getattr(self, "novelty_lambda_max", 1.0)))
+        novelty_warmup_epochs = int(training_options.get("novelty_warmup_epochs",
+                                                         getattr(self, "novelty_warmup_epochs", 2)))
+        try:
+            if hasattr(model, "to"):
+                model.to(device)
+        except Exception:
+            pass
+        try:
+            if hasattr(tokenizer, "to"):
+                tokenizer.to(device)
+        except Exception:
+            pass
+        class TextPairsDataset(Dataset):
+            def __init__(self, inputs: List[str], targets: List[str]):
+                self.inputs = [str(i) for i in inputs]
+                self.targets = [str(t) for t in targets]
+            def __len__(self):
+                return len(self.inputs)
+            def __getitem__(self, idx):
+                return {"input": self.inputs[idx], "target": self.targets[idx]}
+        def collate_text_pairs(batch):
+            inputs = [b["input"] for b in batch]
+            targets = [b["target"] for b in batch]
+            return {"inputs": inputs, "targets": targets}
+        train_ds = TextPairsDataset(train_inp, train_tgt)
+        val_ds = TextPairsDataset(val_inp, val_tgt)
+        num_workers = int(training_options.get("num_workers", getattr(self, "num_workers", 0)))
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+                                  collate_fn=collate_text_pairs, num_workers=num_workers)
+        val_loader = DataLoader(val_ds, batch_size=max(1, batch_size // 2), shuffle=False,
+                                collate_fn=collate_text_pairs, num_workers=num_workers)
+        print(
+            f"[Runner] Text training: {len(train_ds)} train, {len(val_ds)} val, batch_size={batch_size}, epochs={epochs}")
         vocab_size = getattr(tokenizer, "vocab_size", None)
         if vocab_size is None and hasattr(tokenizer, "get_vocab_size"):
             try:
@@ -6193,28 +6145,30 @@ class MagicTrainer:
             except Exception:
                 vocab_size = None
         if vocab_size is None:
-            vocab_size = int(self.run_cfg.get("model", {}).get("vocab_size", 30000))
-
+            vocab_size = int(
+                training_options.get(
+                    "vocab_size",
+                    self.run_cfg.get("model", {}).get("vocab_size", 30000)
+                )
+            )
         embed_tokens = None
         try:
-            dec = getattr(getattr(self.model, "transformer", None), "decoder", None)
+            dec = getattr(getattr(model, "transformer", None), "decoder", None)
             if dec is not None and hasattr(dec, "embed_tokens"):
                 embed_tokens = dec.embed_tokens
             else:
-                et = getattr(getattr(self.model, "transformer", None), "embed_tokens", None)
+                et = getattr(getattr(model, "transformer", None), "embed_tokens", None)
                 if et is not None:
                     embed_tokens = et
         except Exception:
             embed_tokens = None
-
-        model_d_model = getattr(self.model, "d_model",
-                                int(getattr(self.mc, "model", {}).get("d_model", 512) if hasattr(self, "mc") else 512))
-        if hasattr(self.model, "lm_head") and getattr(self.model, "lm_head") is not None:
-            lm_head = self.model.lm_head
+        model_d_model = getattr(model, "d_model",
+                                int(getattr(magic_config, "model", {}).get("d_model", 512) if magic_config else 512))
+        if hasattr(model, "lm_head") and getattr(model, "lm_head") is not None:
+            lm_head = model.lm_head
         else:
-            lm_head = nn.Linear(model_d_model, vocab_size, bias=False).to(self.device)
-            self.model.lm_head = lm_head
-
+            lm_head = nn.Linear(model_d_model, vocab_size, bias=False).to(device)
+            model.lm_head = lm_head
         if embed_tokens is not None and hasattr(embed_tokens, "weight"):
             try:
                 mvocab, md = embed_tokens.weight.shape
@@ -6222,308 +6176,533 @@ class MagicTrainer:
                     lm_head.weight = embed_tokens.weight
             except Exception:
                 pass
-
-        if embed_tokens is not None and hasattr(embed_tokens, "weight"):
-            decoder_embed_module = embed_tokens
-        else:
-            decoder_embed_module = nn.Embedding(vocab_size, model_d_model).to(self.device)
-
+        decoder_embed_module = embed_tokens if embed_tokens is not None else nn.Embedding(vocab_size, model_d_model).to(
+            device)
         if getattr(self, "pretrained_load_report", None):
             try:
                 self._apply_pretrained_states(self.pretrained_load_report, input_proj=None, lm_head=lm_head)
             except Exception:
                 pass
-
-        meta = getattr(self.mc, "meta", {}) if hasattr(self, "mc") else {}
+        meta = getattr(magic_config, "meta", {}) if magic_config else {}
         finetune_transformer = bool(meta.get("finetune_transformer", True))
         finetune_tokenizer = bool(meta.get("finetune_tokenizer", True))
         finetune_difformers = bool(meta.get("finetune_difformers", True))
         finetune_adapters = bool(meta.get("finetune_adapters", True))
-
         param_groups = []
-        run_tr_cfg = self.run_cfg.get("training", {}) if getattr(self, "run_cfg", None) else {}
-        wd = self.weight_decay or 0.0
-
-        tok_obj = getattr(self, "tokenizer", None) or getattr(self.model, "tokenizer", None)
-        if finetune_tokenizer and tok_obj is not None:
+        run_tr_cfg = (self.run_cfg.get("training", {}) if getattr(self, "run_cfg", None) else {}) or {}
+        wd = float(run_tr_cfg.get("weight_decay", weight_decay or 0.0))
+        if finetune_tokenizer and tokenizer is not None:
             try:
-                tok_params = [p for p in tok_obj.parameters() if p.requires_grad]
+                tok_params = [p for p in tokenizer.parameters() if p.requires_grad]
                 if tok_params:
-                    param_groups.append({"params": tok_params,
-                                         "lr": run_tr_cfg.get("tokenizer_lr", max(1e-4, self.lr * 2)),
-                                         "weight_decay": run_tr_cfg.get("tokenizer_weight_decay", 1e-6)})
+                    param_groups.append({
+                        "params": tok_params,
+                        "lr": float(run_tr_cfg.get("tokenizer_lr", max(1e-4, lr * 2))),
+                        "weight_decay": float(run_tr_cfg.get("tokenizer_weight_decay", 1e-6))
+                    })
                     print(f"[Runner] Adding tokenizer params group ({sum(p.numel() for p in tok_params)} params).")
             except Exception:
                 pass
-
         dif_params = []
-        tr = getattr(self.model, "transformer", None)
+        tr = getattr(model, "transformer", None)
         if finetune_difformers and tr is not None:
             try:
                 dif_named = tr.get_difformer_parameter_groups() if hasattr(tr, "get_difformer_parameter_groups") else {}
-                for plist in dif_named.values():
+                for plist in (dif_named.values() if isinstance(dif_named, dict) else []):
                     dif_params += [p for p in plist if p.requires_grad]
             except Exception:
                 pass
         if dif_params:
-            param_groups.append({"params": dif_params,
-                                 "lr": run_tr_cfg.get("difformer_lr", max(1e-4, self.lr * 1.5)),
-                                 "weight_decay": run_tr_cfg.get("difformer_weight_decay", 1e-6)})
-
+            param_groups.append({
+                "params": dif_params,
+                "lr": float(run_tr_cfg.get("difformer_lr", max(1e-4, lr * 1.5))),
+                "weight_decay": float(run_tr_cfg.get("difformer_weight_decay", 1e-6))
+            })
         other_params = []
         if finetune_transformer and tr is not None:
             other_params += [p for p in tr.parameters() if p.requires_grad]
         if finetune_adapters:
-            adapters = getattr(self.model, "adapters", {})
+            adapters = getattr(model, "adapters", {}) or {}
             for a in adapters.values():
                 other_params += [p for p in a.parameters() if p.requires_grad]
         other_params += [p for p in lm_head.parameters() if p.requires_grad]
-        # include decoder_embed_module if trainable
         try:
             if hasattr(decoder_embed_module, "parameters"):
                 other_params += [p for p in decoder_embed_module.parameters() if p.requires_grad]
         except Exception:
             pass
-
         if other_params:
-            param_groups.append({"params": other_params,
-                                 "lr": run_tr_cfg.get("transformer_lr", self.lr),
-                                 "weight_decay": run_tr_cfg.get("weight_decay", wd)})
-            print(f"[Runner] Transformer/LM params group added ({sum(p.numel() for p in other_params)} params).")
-
+            param_groups.append({
+                "params": other_params,
+                "lr": float(run_tr_cfg.get("transformer_lr", lr)),
+                "weight_decay": float(run_tr_cfg.get("weight_decay", wd)),
+            })
+            try:
+                print(f"[Runner] Transformer/LM params group added ({sum(p.numel() for p in other_params)} params).")
+            except Exception:
+                pass
         param_groups = self._dedupe_param_groups(param_groups)
         if not param_groups:
             base_params = [p for p in lm_head.parameters() if p.requires_grad]
             if base_params:
-                param_groups = [{"params": base_params, "lr": self.lr, "weight_decay": wd}]
-
-        optimizer = torch.optim.AdamW(param_groups, lr=self.lr, weight_decay=wd)
+                param_groups = [{"params": base_params, "lr": lr, "weight_decay": wd}]
+        optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd)
         if getattr(self, "pretrained_load_report", None):
             try:
                 _ = self._maybe_load_optimizer_state(self.pretrained_load_report, optimizer)
             except Exception:
                 pass
-
+        if not any(p.requires_grad for g in optimizer.param_groups for p in g.get("params", [])):
+            raise RuntimeError("No trainable parameters found in optimizer.param_groups. Nothing to train.")
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=2)
-        scaler = torch.cuda.amp.GradScaler(enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available()))
-
+        scaler = torch.cuda.amp.GradScaler(enabled=(str(device).startswith("cuda") and torch.cuda.is_available()))
         pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
         ignore_index = -100
-        best_ppl = float("inf")
+        best_val_loss = float("inf")
 
-        sim_weight = float(self.run_cfg.get("training", {}).get("creativity", {}).get("sim_weight", 0.5))
-        mem_penalty_weight = float(
-            self.run_cfg.get("training", {}).get("creativity", {}).get("mem_penalty_weight", 1e-2))
-        mem_ce_threshold = float(self.run_cfg.get("training", {}).get("creativity", {}).get("mem_ce_threshold", 0.05))
-        use_embedding_sim = bool(self.run_cfg.get("training", {}).get("creativity", {}).get("use_embedding_sim", True))
+        def ngrams_fn(tokens: List[str], n: int) -> List[Tuple[str, ...]]:
+            return [tuple(tokens[i:i + n]) for i in range(max(0, len(tokens) - n + 1))]
 
-        total_batches_all_epochs = max(1, self.epochs * max(1, len(train_loader)))
-        completed_batches = 0
+        def text_ngram_overlap_fraction(pred_tokens: List[str], ref_tokens: List[str], n: int = 4) -> float:
+            ref_ngrams = ngrams_fn(ref_tokens, n)
+            if not ref_ngrams:
+                return 0.0
+            pred_ngrams = Counter(ngrams_fn(pred_tokens, n))
+            ref_ngrams_counts = Counter(ref_ngrams)
+            overlap = 0
+            for ng, cnt in ref_ngrams_counts.items():
+                overlap += min(cnt, pred_ngrams.get(ng, 0))
+            return overlap / float(len(ref_ngrams))
 
-        def _show_random_samples(n=5):
-            pool = val_texts if val_texts else train_texts
-            if not pool:
-                return []
-            idxs = random.sample(range(len(pool)), min(n, len(pool)))
-            saved_requires = [p.requires_grad for p in self.model.parameters()]
-            saved_mode = self.model.training
-            samples = []
-            try:
-                for p in self.model.parameters(): p.requires_grad = False
-                self.model.eval()
-                for i in idxs:
-                    txt = pool[i]
-                    tok = self.safe_tokenize(tokenizer, [txt], max_length=self.max_seq_len)
-                    input_ids = tok["input_ids"].to(self.device)
-                    attn = tok.get("attention_mask", None)
-                    if attn is not None: attn = attn.to(self.device)
-                    with torch.no_grad(), torch.cuda.amp.autocast(
-                            enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available())):
-                        out = self.model(inputs={"text": input_ids}, outputs=["text"],
-                                         attention_masks={"text": attn} if attn is not None else None, return_dict=True)
-                        logits = out.get("logits", None)
-                        if logits is None:
-                            pred_text = "<no logits>"
-                            pred_ids = []
+        def _safe_tokenizer_encode(texts: List[str], modality: str = "text"):
+            device_local = device
+            D = getattr(self, "embed_dim", None)
+
+            def _is_transformer_emb_tensor(t: torch.Tensor) -> bool:
+                if not isinstance(t, torch.Tensor) or t.dim() < 2:
+                    return False
+                if D is None:
+                    return True
+                return t.dim() == 3 and t.size(-1) == D or (t.dim() == 2 and t.size(-1) == D)
+
+            def _is_mel_tensor(t: torch.Tensor) -> bool:
+                if not isinstance(t, torch.Tensor):
+                    return False
+                if t.dim() == 3:
+                    n_mels = getattr(tokenizer, "n_mels", None)
+                    if n_mels is not None and t.size(1) == n_mels:
+                        return True
+                if t.dim() == 2:
+                    n_mels = getattr(tokenizer, "n_mels", None)
+                    if n_mels is not None and t.size(0) == n_mels:
+                        return True
+                return False
+
+            def _mel_to_transformer_emb(mel: torch.Tensor):
+                tok = tokenizer
+                if mel.dim() == 2:
+                    mel = mel.unsqueeze(0)
+                mel = mel.to(device_local)
+                if not hasattr(tok, "encoder") or not hasattr(tok, "rvq") or not hasattr(tok, "to_transformer"):
+                    raise RuntimeError("Tokenizer missing encoder/rvq/to_transformer required to convert mel->emb.")
+                z, skips = tok.encoder(mel)
+                z = z.permute(0, 2, 1).contiguous()
+                qst, indices, qsum = tok.rvq(z)
+                emb = tok.to_transformer(qst)
+                meta = {"indices": indices, "skips": skips, "mels_shape": mel.shape}
+                return emb, meta
+
+            def _tokens_list_to_embs(batch_token_lists: List[List[str]]):
+                tok = tokenizer
+                if hasattr(tok, "tokens_to_embeddings"):
+                    out = tok.tokens_to_embeddings(batch_token_lists)
+                    if isinstance(out, torch.Tensor):
+                        if out.dim() == 2:
+                            out = out.unsqueeze(1)
+                        return out.to(device_local)
+                if hasattr(tok, "embed_tokens"):
+                    emb_list = []
+                    for toks in batch_token_lists:
+                        emb = tok.embed_tokens(toks)
+                        if isinstance(emb, torch.Tensor):
+                            if emb.dim() == 3 and emb.size(0) == 1:
+                                emb = emb.squeeze(0)
+                            pooled = emb.mean(dim=0)
+                            emb_list.append(pooled)
                         else:
-                            ids = logits.argmax(dim=-1).cpu().squeeze(0).tolist()
-                            pred_ids = ids
-                            try:
-                                if hasattr(tokenizer, "decode"):
-                                    pred_text = tokenizer.decode([int(x) for x in ids], skip_special_tokens=True)
-                                else:
-                                    pred_text = " ".join(map(str, ids))
-                            except Exception:
-                                pred_text = str(ids)
-                    samples.append({"input": txt, "pred": pred_text, "pred_ids": pred_ids})
-            finally:
-                for p, r in zip(self.model.parameters(), saved_requires): p.requires_grad = r
-                if saved_mode:
-                    self.model.train()
+                            raise TypeError("embed_tokens returned non-tensor")
+                    stacked = torch.stack(emb_list, dim=0).to(device_local)
+                    return stacked.unsqueeze(1)
+                ta = getattr(tokenizer, "text_adapter", None)
+                if ta is not None:
+                    token_to_id = getattr(ta, "token_to_id", None)
+                    token_emb = getattr(ta, "token_emb", None)
+                    if token_to_id is not None and token_emb is not None:
+                        emb_list = []
+                        for toks in batch_token_lists:
+                            ids = torch.tensor([token_to_id.get(t, token_to_id.get(ta.unk_token, 0)) for t in toks],
+                                               dtype=torch.long, device=token_emb.weight.device)
+                            if ids.numel() == 0:
+                                ids = torch.tensor([token_to_id.get(ta.unk_token, 0)], dtype=torch.long,
+                                                   device=token_emb.weight.device)
+                            e = token_emb(ids)
+                            pooled = e.mean(dim=0)
+                            emb_list.append(pooled)
+                        stacked = torch.stack(emb_list, dim=0).to(device_local)
+                        return stacked.unsqueeze(1)
+                raise TypeError(
+                    "Cannot convert token lists to embeddings: implement tokenizer.tokens_to_embeddings or provide text_adapter with token_emb/token_to_id."
+                )
+            def _stack_and_pad_if_needed(seq_list):
+                if not seq_list:
+                    return torch.empty((0, 0, D), device=device_local)
+                if isinstance(seq_list[0], torch.Tensor) and _is_mel_tensor(seq_list[0]):
+                    emb_list = []
+                    meta_list = []
+                    for mel in seq_list:
+                        emb_i, meta_i = _mel_to_transformer_emb(mel)
+                        emb_list.append(emb_i.squeeze(0) if emb_i.dim() == 3 and emb_i.size(0) == 1 else emb_i)
+                        meta_list.append(meta_i)
+                    T_max = max(e.size(0) for e in emb_list)
+                    B = len(emb_list)
+                    emb_pad = emb_list[0].new_zeros((B, T_max, emb_list[0].size(1)))
+                    for i, e in enumerate(emb_list):
+                        emb_pad[i, : e.size(0), :] = e
+                    return emb_pad, meta_list
+                T_max = max(x.size(0) for x in seq_list)
+                B = len(seq_list)
+                emb_pad = seq_list[0].new_zeros((B, T_max, seq_list[0].size(1)))
+                for i, e in enumerate(seq_list):
+                    if e.dim() == 1:
+                        e = e.unsqueeze(0)
+                    emb_pad[i, : e.size(0), :] = e
+                return emb_pad, [None] * B
+            try:
+                enc = tokenizer.encode(texts, modality=modality)
+                if isinstance(enc, tuple) and len(enc) >= 2:
+                    emb_out, meta = enc[0], enc[1]
                 else:
-                    self.model.eval()
-            return samples
-
-        for ep in range(1, self.epochs + 1):
-            self.model.train()
-            total_loss_accum = 0.0
-            total_tokens = 0
-            optimizer.zero_grad()
-            eval_examples = []
-
-            for step, batch in enumerate(train_loader):
-                batch: dict
-                input_ids = batch["input_ids"].to(self.device)
-                attention_mask = batch.get("attention_mask", None)
-                if attention_mask is not None: attention_mask = attention_mask.to(self.device)
-
-                with torch.cuda.amp.autocast(
-                        enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available())):
-                    out = self.model(inputs={"text": input_ids}, outputs=["text"],
-                                     attention_masks={"text": attention_mask} if attention_mask is not None else None,
-                                     return_dict=True)
-                    logits = out.get("logits", None)
-                    if logits is None:
-                        raise RuntimeError("Model.forward must return 'logits' for text-mode LM training.")
-
-                    if logits.size(1) >= input_ids.size(1):
-                        logits_step = logits[:, :-1, :].contiguous()  # (B, L, V)
-                        labels = input_ids[:, 1:].contiguous()  # (B, L)
-                    else:
-                        L = min(logits.size(1), input_ids.size(1) - 1)
-                        logits_step = logits[:, :L, :].contiguous()
-                        labels = input_ids[:, 1:1 + L].contiguous()
-
-                    labels_mask = labels == pad_id
-                    labels_masked = labels.masked_fill(labels_mask, ignore_index)
-
-                    loss_ce_sum = F.cross_entropy(logits_step.view(-1, logits_step.size(-1)), labels_masked.view(-1),
-                                                  ignore_index=ignore_index, reduction="sum")
-                    n_tokens = int((labels_masked != ignore_index).sum().item())
-                    if n_tokens <= 0:
-                        continue
-                    token_ce = (loss_ce_sum / n_tokens)  # average CE per token (tensor)
-
-                    sim_loss = torch.tensor(0.0, device=self.device)
-                    if use_embedding_sim:
+                    emb_out, meta = enc, [None] * len(texts)
+                if isinstance(emb_out, torch.Tensor):
+                    if _is_transformer_emb_tensor(emb_out):
+                        if emb_out.dim() == 2:
+                            emb_out = emb_out.unsqueeze(0)
+                        return emb_out.float().to(device_local), meta
+                    if _is_mel_tensor(emb_out):
+                        emb_trans, meta_new = _mel_to_transformer_emb(emb_out)
+                        return emb_trans.float().to(device_local), meta_new if meta_new is not None else meta
+                    if emb_out.dim() == 2:
+                        if D is None or emb_out.size(1) == D:
+                            return emb_out.unsqueeze(0).float().to(device_local), meta
+                    raise TypeError("tokenizer.encode returned a tensor of unexpected shape.")
+                if isinstance(emb_out, list):
+                    if all(isinstance(x, list) and len(x) > 0 and isinstance(x[0], str) for x in emb_out):
+                        emb_tensor = _tokens_list_to_embs(emb_out)
+                        return emb_tensor.float().to(device_local), meta
+                    if all(isinstance(x, torch.Tensor) for x in emb_out):
+                        emb_pad, meta_list = _stack_and_pad_if_needed(emb_out)
+                        return emb_pad.float().to(device_local), meta if meta is not None else meta_list
+                    if all(isinstance(x, str) for x in emb_out):
+                        emb_tensor = _tokens_list_to_embs([emb_out])
+                        return emb_tensor.squeeze(1).unsqueeze(0).float().to(device_local), meta
+                raise TypeError("tokenizer.encode returned unsupported structure.")
+            except Exception:
+                emb_seq_list = []
+                meta_seq = []
+                for t in texts:
+                    enc = None
+                    try:
+                        enc = tokenizer.encode(t, modality=modality)
+                    except Exception:
+                        enc = None
+                    if enc is not None:
+                        if isinstance(enc, tuple) and len(enc) >= 2:
+                            e, m = enc[0], enc[1]
+                        else:
+                            e, m = enc, None
+                        if isinstance(e, torch.Tensor):
+                            if _is_transformer_emb_tensor(e):
+                                if e.dim() == 2:
+                                    e = e.unsqueeze(0)
+                                emb_seq_list.append(e.squeeze(0))
+                                meta_seq.append(m)
+                                continue
+                            if _is_mel_tensor(e):
+                                emb_t, meta_t = _mel_to_transformer_emb(e)
+                                emb_seq_list.append(emb_t.squeeze(0))
+                                meta_seq.append(meta_t)
+                                continue
+                            if e.dim() == 2 and (D is None or e.size(1) == D):
+                                emb_seq_list.append(e)
+                                meta_seq.append(m)
+                                continue
+                        if isinstance(e, list) and len(e) > 0 and isinstance(e[0], str):
+                            emb_t = _tokens_list_to_embs([e])
+                            emb_seq_list.append(emb_t.squeeze(0).squeeze(0))
+                            meta_seq.append(m)
+                            continue
+                        if isinstance(e, list) and all(isinstance(x, torch.Tensor) for x in e):
+                            emb_pad, _ = _stack_and_pad_if_needed(e)
+                            emb_seq_list.append(emb_pad.squeeze(0))
+                            meta_seq.append(m)
+                            continue
+                    if hasattr(tokenizer, "text_adapter"):
                         try:
-                            if hasattr(decoder_embed_module, "weight"):
-                                emb_matrix = decoder_embed_module.weight  # (V, D)
-                            elif hasattr(embed_tokens, "weight"):
-                                emb_matrix = embed_tokens.weight
-                            else:
-                                emb_matrix = None
-                            if emb_matrix is not None:
-                                probs = F.softmax(logits_step, dim=-1)  # (B, L, V)
-                                pred_soft_emb = torch.matmul(probs, emb_matrix)  # (B, L, D)
-                                target_emb = decoder_embed_module(labels)  # (B, L, D)
-                                pred_pool = pred_soft_emb.mean(dim=1)  # (B, D)
-                                target_pool = target_emb.mean(dim=1)  # (B, D)
-                                cos = F.cosine_similarity(pred_pool, target_pool, dim=-1).clamp(-1.0, 1.0)  # (B,)
-                                sim_loss = (1.0 - cos).mean()  # differentiable
-                        except Exception:
-                            sim_loss = torch.tensor(0.0, device=self.device)
-
-                    mem_penalty = F.relu(mem_ce_threshold - token_ce) ** 2  # differentiable hinge^2
-
-                    total_step_loss = loss_ce_sum + sim_weight * sim_loss * n_tokens + mem_penalty_weight * mem_penalty * n_tokens
-
-                    if getattr(self, "detailed_eval_jsonl", False) and len(eval_examples) < 20:
-                        try:
-                            pred_ids = logits_step.argmax(dim=-1)[0].cpu().tolist()
-                            eval_examples.append({"pred_ids": pred_ids, "label_ids": labels_masked[0].cpu().tolist()})
+                            mel = tokenizer.text_adapter(t)
+                            if isinstance(mel, list):
+                                mel = mel[0]
+                            if isinstance(mel, str):
+                                raise RuntimeError("text_adapter returned raw str unexpectedly")
+                            if _is_mel_tensor(mel):
+                                emb_t, meta_t = _mel_to_transformer_emb(mel)
+                                emb_seq_list.append(emb_t.squeeze(0))
+                                meta_seq.append(meta_t)
+                                continue
                         except Exception:
                             pass
-
-                scaler.scale(total_step_loss / max(1, getattr(self, "grad_accum", 1))).backward()
-
-                total_loss_accum += float(loss_ce_sum.item())
-                total_tokens += max(1, n_tokens)
-
-                if (step + 1) % max(1, getattr(self, "grad_accum", 1)) == 0:
-                    scaler.unscale_(optimizer)
+                    fake = torch.randn(1, D if D is not None else 512, device=device_local).squeeze(0)
+                    emb_seq_list.append(fake)
+                    meta_seq.append(None)
+                if not emb_seq_list:
+                    return torch.empty((0, 0, D), device=device_local), []
+                emb_pad, meta_list = _stack_and_pad_if_needed(emb_seq_list)
+                final_meta = meta_seq if any(x is not None for x in meta_seq) else meta_list
+                return emb_pad.float().to(device_local), final_meta
+        def compute_novelty_lambda(epoch_idx: int = 0) -> float:
+            if novelty_warmup_epochs <= 0:
+                return float(novelty_lambda_max)
+            frac = min(1.0, float(epoch_idx) / float(novelty_warmup_epochs))
+            return float(frac * novelty_lambda_max)
+        total_batches_all_epochs = max(1, epochs * max(1, len(train_loader)))
+        completed_batches = 0
+        def _show_random_samples(n=5, pool_val_first=True):
+            pool_inp = val_inp if (pool_val_first and val_inp) else train_inp
+            pool_tgt = val_tgt if (pool_val_first and val_tgt) else train_tgt
+            if not pool_inp:
+                return []
+            idxs = random.sample(range(len(pool_inp)), min(n, len(pool_inp)))
+            saved_requires = [p.requires_grad for p in model.parameters()]
+            saved_mode = model.training
+            samples = []
+            try:
+                for p in model.parameters():
+                    p.requires_grad = False
+                model.eval()
+                for i in idxs:
+                    inp = pool_inp[i]
+                    tgt = pool_tgt[i] if i < len(pool_tgt) else ""
+                    pred_text = ""
+                    try:
+                        tok_emb, _ = _safe_tokenizer_encode([inp], modality="text")
+                        input_emb = tok_emb.to(next(model.parameters()).device)
+                        with torch.no_grad():
+                            gen_result = None
+                            try:
+                                gen_result = model.generate(
+                                    input_emb,
+                                    tokenizer=tokenizer,
+                                    max_new_tokens=max_gen_len,
+                                    return_text=True,
+                                    difformer_name="main",
+                                )
+                            except Exception:
+                                gen_result = None
+                            if gen_result is None:
+                                pred_text = ""
+                            else:
+                                if isinstance(gen_result, tuple) and len(gen_result) >= 2:
+                                    pred_text = gen_result[1][0] if gen_result[1] else ""
+                                elif isinstance(gen_result, list):
+                                    pred_text = gen_result[0] if gen_result else ""
+                                elif isinstance(gen_result, str):
+                                    pred_text = gen_result
+                                else:
+                                    pred_text = ""
+                    except Exception:
+                        pred_text = "<err>"
+                    samples.append({"input": inp, "target": tgt, "pred": pred_text})
+            finally:
+                for p, r in zip(model.parameters(), saved_requires):
+                    p.requires_grad = r
+                if saved_mode:
+                    model.train()
+                else:
+                    model.eval()
+            return samples
+        for ep in range(1, epochs + 1):
+            try:
+                self.current_epoch = ep - 1
+            except Exception:
+                pass
+            model.train()
+            total_loss_accum = 0.0
+            total_elements = 0
+            optimizer.zero_grad()
+            for step, batch in enumerate(train_loader):
+                assert isinstance(batch, dict)
+                raw_inputs = batch["inputs"]
+                raw_targets = batch["targets"]
+                device_local = next(model.parameters()).device
+                with torch.no_grad():
+                    enc_emb, enc_meta = _safe_tokenizer_encode(raw_inputs, modality="text")
+                    tgt_emb, tgt_meta = _safe_tokenizer_encode(raw_targets, modality="text")
+                enc_emb = enc_emb.to(device_local)
+                tgt_emb = tgt_emb.to(device_local)
+                if tgt_emb.size(1) < 2:
+                    decoder_input_emb = tgt_emb
+                    target_emb_shift = tgt_emb
+                else:
+                    decoder_input_emb = tgt_emb[:, :-1, :].contiguous()
+                    target_emb_shift = tgt_emb[:, 1:, :].contiguous()
+                with torch.cuda.amp.autocast(enabled=(
+                        mixed_precision and str(device_local).startswith("cuda") and torch.cuda.is_available())):
+                    dec_out = model.transformer.forward(enc_emb, None, decoder_input_emb, None, return_dict=True)
+                    last_hidden = dec_out["decoder"]["last_hidden_state"]
+                    min_len = min(last_hidden.size(1), target_emb_shift.size(1))
+                    pred = last_hidden[:, :min_len, :].contiguous()
+                    tgt = target_emb_shift[:, :min_len, :].contiguous()
+                    loss_recon = F.mse_loss(pred, tgt, reduction="mean")  # tensor with grad_fn
+                    n_elems = pred.numel()  # int
+                    loss_recon_sum_tensor = loss_recon * n_elems  # tensor
+                    penalty = 0.0
+                    novelty_lambda = compute_novelty_lambda(ep - 1)
+                    if novelty_lambda > 0.0:
+                        gen_texts = None
+                        try:
+                            gen_result = model.generate(
+                                enc_emb,
+                                tokenizer=tokenizer,
+                                max_new_tokens=max_gen_len,
+                                return_text=True,
+                                difformer_name="main",
+                            )
+                            if isinstance(gen_result, tuple) and len(gen_result) >= 2:
+                                gen_texts = gen_result[1]
+                            elif isinstance(gen_result, list):
+                                gen_texts = gen_result
+                            elif isinstance(gen_result, str):
+                                gen_texts = [gen_result]
+                        except Exception:
+                            gen_texts = None
+                        if gen_texts is None:
+                            gen_texts = [""] * pred.size(0)
+                        overlaps = []
+                        for ptxt, ref in zip(gen_texts, raw_targets):
+                            p_tokens = ptxt.split() if isinstance(ptxt, str) else str(ptxt).split()
+                            r_tokens = ref.split()
+                            overlaps.append(text_ngram_overlap_fraction(p_tokens, r_tokens, n=ngram_n))
+                        avg_overlap = float(sum(overlaps) / (len(overlaps) or 1.0))
+                        penalty = novelty_lambda * avg_overlap
+                    penalty_tensor = torch.tensor(float(penalty), device=device_local,
+                                                  dtype=loss_recon_sum_tensor.dtype)
+                    total_step_loss_tensor = (loss_recon_sum_tensor / max(1, n_elems)) + penalty_tensor
+                scaler.scale(total_step_loss_tensor / float(max(1, grad_accum))).backward()
+                try:
+                    total_loss_accum += float(loss_recon_sum_tensor.detach().cpu().item())
+                except Exception:
+                    total_loss_accum += 0.0
+                total_elements += max(1, n_elems)
+                if (step + 1) % max(1, grad_accum) == 0:
                     try:
                         all_opt_params = []
                         for g in optimizer.param_groups:
                             all_opt_params += [p for p in g["params"] if p is not None]
-                        if all_opt_params:
-                            clip_grad_norm_(all_opt_params,
-                                            max_norm=self.run_cfg.get("training", {}).get("max_grad_norm", 1.0))
+                        if all_opt_params and adaptive_grad_clipping:
+                            clip_val = float(training_options.get("max_grad_norm", 1.0))
+                            try:
+                                scaler.unscale_(optimizer)
+                            except Exception:
+                                pass
+                            clip_grad_norm_(all_opt_params, max_norm=clip_val)
                     except Exception:
                         pass
-                    scaler.step(optimizer)
-                    scaler.update()
+                    try:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    except Exception as e:
+                        try:
+                            optimizer.step()
+                        except Exception:
+                            pass
                     optimizer.zero_grad()
-
                 completed_batches += 1
                 try:
                     frac = float(completed_batches) / float(total_batches_all_epochs)
                     print(f"__GUI_PROGRESS__:{frac}", flush=True)
                 except Exception:
                     pass
-
-            avg_token_loss = (total_loss_accum / total_tokens) if total_tokens > 0 else float("inf")
-            train_ppl = math.exp(avg_token_loss) if avg_token_loss < 100 else float("inf")
-
-            saved_req = [p.requires_grad for p in self.model.parameters()]
-            for p in self.model.parameters(): p.requires_grad = False
-            self.model.eval()
-            val_loss = 0.0
-            val_tokens = 0
-            val_examples = []
+            avg_mse = (total_loss_accum / total_elements) if total_elements > 0 else float("inf")
+            train_ppl = math.exp(avg_mse) if avg_mse < 100 else float("inf")
+            saved_requires = [p.requires_grad for p in model.parameters()]
+            for p in model.parameters():
+                p.requires_grad = False
+            model.eval()
+            val_mse_sum = 0.0
+            val_elements = 0
+            val_overlaps = []
             with torch.no_grad():
                 for batch in val_loader:
-                    batch: dict
-                    input_ids = batch["input_ids"].to(self.device)
-                    attention_mask = batch.get("attention_mask", None)
-                    if attention_mask is not None: attention_mask = attention_mask.to(self.device)
-
-                    out = self.model(inputs={"text": input_ids}, outputs=["text"],
-                                     attention_masks={"text": attention_mask} if attention_mask is not None else None,
-                                     return_dict=True)
-                    logits = out.get("logits", None)
-                    if logits is None:
-                        raise RuntimeError("Model.forward did not return 'logits' on eval.")
-                    if logits.size(1) >= input_ids.size(1):
-                        logits_step = logits[:, :-1, :].contiguous()
-                        labels = input_ids[:, 1:].contiguous()
+                    raw_inputs_v = batch["inputs"]
+                    raw_targets_v = batch["targets"]
+                    device_local = next(model.parameters()).device
+                    enc_emb, enc_meta = _safe_tokenizer_encode(raw_inputs_v, modality="text")
+                    tgt_emb, tgt_meta = _safe_tokenizer_encode(raw_targets_v, modality="text")
+                    enc_emb = enc_emb.to(device_local)
+                    tgt_emb = tgt_emb.to(device_local)
+                    if tgt_emb.size(1) < 2:
+                        decoder_input_emb = tgt_emb
+                        target_emb_shift = tgt_emb
                     else:
-                        L = min(logits.size(1), input_ids.size(1) - 1)
-                        logits_step = logits[:, :L, :].contiguous()
-                        labels = input_ids[:, 1:1 + L].contiguous()
-                    labels_masked = labels.masked_fill(labels == pad_id, ignore_index)
+                        decoder_input_emb = tgt_emb[:, :-1, :].contiguous()
+                        target_emb_shift = tgt_emb[:, 1:, :].contiguous()
+                    dec_out = model.transformer.forward(enc_emb, None, decoder_input_emb, None, return_dict=True)
+                    last_hidden = dec_out["decoder"]["last_hidden_state"]
+                    min_len = min(last_hidden.size(1), target_emb_shift.size(1))
+                    pred = last_hidden[:, :min_len, :].contiguous()
+                    tgt = target_emb_shift[:, :min_len, :].contiguous()
+                    loss_recon = float(F.mse_loss(pred, tgt, reduction="mean").item())
+                    n_elems = pred.numel()
+                    val_mse_sum += loss_recon * n_elems
+                    val_elements += n_elems
+                    gen_texts = None
                     try:
-                        loss = F.cross_entropy(logits_step.view(-1, logits_step.size(-1)), labels_masked.view(-1),
-                                               ignore_index=ignore_index, reduction="sum")
+                        gen_result = model.generate(
+                            enc_emb,
+                            tokenizer=tokenizer,
+                            max_new_tokens=max_gen_len,
+                            return_text=True,
+                            difformer_name="main",
+                        )
+                        if isinstance(gen_result, tuple) and len(gen_result) >= 2:
+                            gen_texts = gen_result[1]
+                        elif isinstance(gen_result, list):
+                            gen_texts = gen_result
+                        elif isinstance(gen_result, str):
+                            gen_texts = [gen_result]
                     except Exception:
-                        loss = F.cross_entropy(logits_step.view(-1, logits_step.size(-1)), labels_masked.view(-1),
-                                               ignore_index=ignore_index)
-                    val_loss += float(loss.item())
-                    val_tokens += int((labels_masked != ignore_index).sum().item())
-                    if getattr(self, "detailed_eval_jsonl", False) and len(val_examples) < 20:
-                        try:
-                            pred_ids = logits_step.argmax(dim=-1)[0].cpu().tolist()
-                            val_examples.append({"pred_ids": pred_ids, "label_ids": labels_masked[0].cpu().tolist()})
-                        except Exception:
-                            pass
-
-            for p, v in zip(self.model.parameters(), saved_req): p.requires_grad = v
-
-            val_avg_token_loss = (val_loss / val_tokens) if val_tokens > 0 else float("inf")
-            val_ppl = math.exp(val_avg_token_loss) if val_avg_token_loss < 100 else float("inf")
-
+                        gen_texts = None
+                    if gen_texts is None:
+                        gen_texts = [""] * pred.size(0)
+                    for ptxt, ref in zip(gen_texts, raw_targets_v):
+                        p_tokens = ptxt.split() if isinstance(ptxt, str) else str(ptxt).split()
+                        r_tokens = ref.split()
+                        val_overlaps.append(text_ngram_overlap_fraction(p_tokens, r_tokens, n=ngram_n))
+            for p, r in zip(model.parameters(), saved_requires):
+                p.requires_grad = r
+            val_avg_mse = (val_mse_sum / val_elements) if val_elements > 0 else float("inf")
+            val_ppl = math.exp(val_avg_mse) if val_avg_mse < 100 else float("inf")
+            avg_overlap = float(sum(val_overlaps) / (len(val_overlaps) if val_overlaps else 1.0))
             try:
-                scheduler.step(val_avg_token_loss)
+                scheduler.step(val_avg_mse)
             except Exception:
                 pass
-
-            if val_avg_token_loss < best_ppl:
-                best_ppl = val_avg_token_loss
+            if val_avg_mse < best_val_loss:
+                best_val_loss = val_avg_mse
                 try:
-                    best_path = os.path.join(self.ckpt_dir, f"best_model_text_mode_ep{ep}.pt")
-                    save_obj = {"model_state": self.model.state_dict(), "optimizer": optimizer.state_dict()}
+                    best_path = os.path.join(ckpt_dir, f"best_model_text_mode_ep{ep}.pt")
+                    save_obj = {"model_state": model.state_dict(), "optimizer": optimizer.state_dict()}
                     try:
-                        tok = getattr(self, "tokenizer", None)
+                        tok = tokenizer
                         if tok is not None and hasattr(tok, "state_dict"):
                             save_obj["tokenizer_state"] = tok.state_dict()
                     except Exception:
@@ -6531,11 +6710,6 @@ class MagicTrainer:
                     self._atomic_torch_save(save_obj, best_path)
                 except Exception as e:
                     print("[Runner][WARN] failed to save best checkpoint:", e)
-
-            try:
-                lr = optimizer.param_groups[0]["lr"]
-            except Exception:
-                lr = None
             try:
                 opt_params_for_norm = []
                 for g in optimizer.param_groups:
@@ -6543,20 +6717,18 @@ class MagicTrainer:
                 grad_norm = float(self._compute_grad_norm(opt_params_for_norm)) if opt_params_for_norm else None
             except Exception:
                 grad_norm = None
-
             metrics = {
                 "epoch": ep,
                 "train_ppl": float(train_ppl),
                 "val_ppl": float(val_ppl),
-                "train_loss_token": float(avg_token_loss),
-                "val_loss_token": float(val_avg_token_loss),
-                "lr": float(lr) if lr is not None else None,
+                "train_loss_token": float(avg_mse),
+                "val_loss_token": float(val_avg_mse),
+                "lr": float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else None,
                 "grad_norm": float(grad_norm) if grad_norm is not None else None,
-                "batch_size": int(self.batch_size),
+                "batch_size": int(batch_size),
             }
-
             print(
-                f"[Runner][Epoch {ep}/{self.epochs}] train_ppl={train_ppl:.3f} val_ppl={val_ppl:.3f} lr={lr} grad_norm={grad_norm}")
+                f"[Runner][Epoch {ep}/{epochs}] train_ppl={train_ppl:.3f} val_ppl={val_ppl:.3f} lr={metrics['lr']} grad_norm={metrics['grad_norm']}")
             try:
                 self._record_metrics(metrics, epoch=ep)
             except Exception as e:
@@ -6567,28 +6739,23 @@ class MagicTrainer:
                     "epoch": ep,
                     "train_ppl": float(train_ppl),
                     "val_ppl": float(val_ppl),
-                    "lr": lr
+                    "lr": metrics["lr"]
                 }
                 print("__VIZ_TEXT__:" + json.dumps(viz_payload, separators=(",", ":"), ensure_ascii=False), flush=True)
             except Exception:
                 pass
-
-            if getattr(self, "detailed_eval_jsonl", False) and (eval_examples or val_examples):
+            if detailed_eval_jsonl:
                 try:
-                    all_examples = eval_examples + val_examples
-                    if all_examples:
-                        self.write_detailed_eval(all_examples)
-                except Exception as e:
-                    print("[Runner][WARN] write_detailed_eval failed:", e)
-
-            if ep % getattr(self, "save_freq", 1) == 0 or ep == self.epochs:
+                    pass
+                except Exception:
+                    pass
+            if ep % save_freq == 0 or ep == epochs:
                 try:
-                    cp_path = os.path.join(self.ckpt_dir, f"epoch_{ep}_model.pt")
-                    self._atomic_torch_save(
-                        {"model_state": self.model.state_dict(), "optimizer": optimizer.state_dict()}, cp_path)
+                    cp_path = os.path.join(ckpt_dir, f"epoch_{ep}_model.pt")
+                    self._atomic_torch_save({"model_state": model.state_dict(), "optimizer": optimizer.state_dict()},
+                                            cp_path)
                 except Exception as e:
                     print("[Runner][WARN] epoch save failed:", e)
-
             try:
                 samples = _show_random_samples(n=5)
                 try:
@@ -6597,495 +6764,14 @@ class MagicTrainer:
                     pass
             except Exception as e:
                 print("[Runner][WARN] sample display failed:", e)
-
-        print("[Runner] Text-mode LM training complete. best_val_token_loss=", best_ppl)
-        return
-
-    # noinspection PyArgumentList
-    def _to_python(self, obj):
-        try:
-            import torch as _torch, numpy as _np, pandas as _pd
-        except Exception:
-            _torch = None
-            _np = None
-            _pd = None
-
-        if obj is None or isinstance(obj, (str, bool, int, float)):
-            return obj
-
-        if _torch is not None and isinstance(obj, _torch.Tensor):
-            try:
-                n = obj.detach().cpu().numpy()
-            except Exception:
-                try:
-                    return float(obj.item())
-                except Exception:
-                    return str(obj)
-            return self._to_python(n)
-
-        if _np is not None and isinstance(obj, (_np.generic, _np.ndarray)):
-            try:
-                if getattr(obj, "ndim", 0) == 0:
-                    py = obj.item()
-                    if isinstance(py, (_np.integer,)):
-                        return int(py)
-                    if isinstance(py, (_np.floating,)):
-                        return float(py)
-                    return py
-                else:
-                    return [self._to_python(x) for x in obj.tolist()]
-            except Exception:
-                try:
-                    return obj.tolist()
-                except Exception:
-                    return str(obj)
-
-        if _pd is not None and isinstance(obj, _pd.DataFrame):
-            try:
-                return obj.to_dict(orient="records")
-            except Exception:
-                return str(obj)
-        if _pd is not None and isinstance(obj, _pd.Series):
-            try:
-                return self._to_python(obj.values)
-            except Exception:
-                return str(obj)
-
-        if isinstance(obj, dict):
-            return {str(k): self._to_python(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [self._to_python(v) for v in obj]
-
-        try:
-            return int(obj)
-        except Exception:
-            try:
-                return float(obj)
-            except Exception:
-                try:
-                    return str(obj)
-                except Exception:
-                    return None
-
-    def _strip_special_and_listify(self, ids, tok_obj=None, pad_id=None, eos_id=None):
-        try:
-            import numpy as _np
-        except Exception:
-            _np = None
-
-        try:
-            import torch as _torch
-            if _torch is not None and isinstance(ids, _torch.Tensor):
-                ids = ids.detach().cpu().tolist()
-            else:
-                ids = list(_np.asarray(ids).tolist())
-        except Exception:
-            try:
-                return [int(ids)]
-            except Exception:
-                return []
-
-        if len(ids) == 1 and isinstance(ids[0], (list, tuple)):
-            try:
-                ids = list(map(int, ids[0]))
-            except Exception:
-                ids = [int(ids[0])]
-
-        special = set()
-        try:
-            if tok_obj is not None:
-                for n in ("pad_token_id", "eos_token_id", "bos_token_id"):
-                    v = getattr(tok_obj, n, None)
-                    if v is not None:
-                        special.add(int(v))
-        except Exception:
-            pass
-
-        if pad_id is not None:
-            try:
-                special.add(int(pad_id))
-            except Exception:
-                pass
-        if eos_id is not None:
-            try:
-                special.add(int(eos_id))
-            except Exception:
-                pass
-
-        cleaned = []
-        for t in ids:
-            t_int = int(t)
-            cleaned.append(t_int)
-            if eos_id is not None and t_int == int(eos_id):
-                break
-        if pad_id is not None:
-            while cleaned and cleaned[-1] == int(pad_id):
-                cleaned.pop()
-        return cleaned
-
-    def _prep_mask(self, m):
-        try:
-            if m is None:
-                return None
-            if isinstance(m, np.ndarray):
-                m = torch.from_numpy(m)
-            if isinstance(m, list):
-                m = torch.tensor(m)
-            if not isinstance(m, torch.Tensor):
-                try:
-                    m = torch.tensor(m)
-                except Exception:
-                    return None
-            if not m.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.bool):
-                try:
-                    m = m.long()
-                except Exception:
-                    pass
-            try:
-                m = m.to(self.device)
-            except Exception:
-                pass
-            if m.dim() == 4:
-                return m
-            if m.dim() == 3:
-                return m.unsqueeze(1)
-            if m.dim() == 2:
-                return m.unsqueeze(1).unsqueeze(2)
-            if m.dim() == 1:
-                return m.unsqueeze(0).unsqueeze(1).unsqueeze(2)
-            return None
-        except Exception:
-            return None
-
-    def _reconstruct_row(self, original_X, idx: int):
-        try:
-            if original_X is not None and isinstance(original_X, pd.DataFrame):
-                return original_X.iloc[idx].to_dict()
-        except Exception:
-            pass
-        try:
-            arr = np.asarray(original_X)
-            if arr.ndim == 1:
-                return {"col_0": arr[idx].item() if hasattr(arr[idx], "item") else arr[idx]}
-            elif arr.ndim == 2:
-                row = arr[idx]
-                return {f"col_{i}": (row[i].item() if hasattr(row[i], "item") else row[i]) for i in range(row.shape[0])}
-        except Exception:
-            pass
-        try:
-            return {"row_index": int(idx)}
-        except Exception:
-            return {"row": str(idx)}
-
-    def _discover_originals_and_tokenizer(self):
-
-        res = {"original_dataframe": None,
-               "original_input_texts": None,
-               "original_target_texts": None,
-               "label_encoder": None,
-               "tokenizer_obj": None}
-        try:
-            if hasattr(self, "preprocessors"):
-                pp = getattr(self, "preprocessors")
-                if isinstance(pp, dict):
-                    for k in ("original_dataframe", "original_input_texts", "original_target_texts", "label_encoder"):
-                        if k in pp and res.get(k) is None:
-                            res[k] = pp.get(k)
-        except Exception:
-            pass
-        try:
-            if getattr(self, "mc", None) is not None and hasattr(self.mc, "preprocessors"):
-                pp = getattr(self.mc, "preprocessors")
-                if isinstance(pp, dict):
-                    for k in ("original_dataframe", "original_input_texts", "original_target_texts", "label_encoder"):
-                        if k in pp and res.get(k) is None:
-                            res[k] = pp.get(k)
-        except Exception:
-            pass
-        for name in (
-        "original_dataframe", "original_input_texts", "original_target_texts", "label_encoder", "tokenizer",
-        "tokenizer_obj"):
-            try:
-                v = getattr(self, name, None)
-                if v is not None and res.get(name) is None:
-                    res[name] = v
-            except Exception:
-                pass
-        try:
-            m = getattr(self, "model", None)
-            if m is not None:
-                cand = getattr(m, "tokenizer", None) or getattr(getattr(m, "transformer", None), "tokenizer", None)
-                if cand is not None and res["tokenizer_obj"] is None:
-                    res["tokenizer_obj"] = cand
-        except Exception:
-            pass
-        if res["tokenizer_obj"] is None:
-            try:
-                tr = getattr(self.model, "transformer", None)
-                if tr is not None:
-                    from modeling_magic import MagicTokenizer  # type: ignore
-                    res["tokenizer_obj"] = MagicTokenizer(tr)
-            except Exception:
-                pass
-        if res["tokenizer_obj"] is None:
-            try:
-                res["tokenizer_obj"] = getattr(self, "tokenizer", None)
-            except Exception:
-                res["tokenizer_obj"] = None
-        return res
-
-    def _robust_decode(self, mel_tensor, tok_obj, meta):
-        if tok_obj is None or not hasattr(tok_obj, "decode_from_embeddings"):
-            return "<no-magic-tokenizer>", "no-tokenizer"
-
-        try:
-            out = tok_obj.decode_from_embeddings(mel_tensor, meta)
-            return out, "magic-emb-decode"
-        except Exception as e:
-            return f"<decode-error: {e}>", "error"
-
-    def _show_random_samples_seq_with_robust_decode(
-            self, n=5, prefer_val=True, max_out_len=64,
-            X_train=None, y_train=None, X_val=None, y_val=None,
-            X_test=None, y_test=None, return_mel=True):
-        src = self._discover_originals_and_tokenizer()
-        tok = src.get("tokenizer_obj") or getattr(self, "tokenizer", None)
-        if tok is None:
-            print("[Runner][WARN] No MagicTokenizer available.")
-            return []
-
-        debug = bool(self.run_cfg.get("training", {}).get("debug_samples", False))
-
-        def _maybe(arg, *names):
-            if arg is not None:
-                return arg
-            for nm in names:
-                v = getattr(self, nm, None)
-                if v is not None:
-                    return v
-            pp = getattr(self, "preprocessors", None)
-            if isinstance(pp, dict):
-                for nm in names:
-                    if nm in pp and pp[nm] is not None:
-                        return pp[nm]
-            mc_pp = getattr(getattr(self, "mc", None), "preprocessors", None)
-            if isinstance(mc_pp, dict):
-                for nm in names:
-                    if nm in mc_pp and mc_pp[nm] is not None:
-                        return mc_pp[nm]
-            return None
-
-        X_train = _maybe(X_train, "X_train_np", "X_train")
-        y_train = _maybe(y_train, "y_train_arr", "y_train")
-        X_val = _maybe(X_val, "X_val_np", "X_val")
-        y_val = _maybe(y_val, "y_val_arr", "y_val")
-        X_test = _maybe(X_test, "X_test_np", "X_test")
-        y_test = _maybe(y_test, "y_test_arr", "y_test")
-
-        pool_X, pool_y = None, None
-        if prefer_val and X_val is not None and y_val is not None:
-            pool_X, pool_y = X_val, y_val
-        if pool_X is None and X_train is not None and y_train is not None:
-            pool_X, pool_y = X_train, y_train
-        if pool_X is None and X_test is not None and y_test is not None:
-            pool_X, pool_y = X_test, y_test
-        if pool_X is None:
-            print("[Runner][WARN] No data available for sampling.")
-            return []
-
-        pool_len = len(pool_X)
-        idxs = random.sample(range(pool_len), min(n, pool_len))
-
-        samples = []
-        self.model.eval()
-        with torch.no_grad():
-            for i in idxs:
-                raw = pool_X[i]
-                target = pool_y[i] if (pool_y is not None and i < len(pool_y)) else None
-
-                if isinstance(raw, str):
-                    inp = raw
-                else:
-                    try:
-                        arr = np.asarray(raw)
-                        inp = torch.tensor(arr, dtype=torch.float32, device=self.device).unsqueeze(0)
-                    except Exception:
-                        inp = raw
-
-                modality = "text" if isinstance(inp, str) else "tabular"
-
-                try:
-                    emb, meta = tok.encode(inp, modality=modality, structured_dropout_p=0.0)
-                except Exception as e:
-                    samples.append({"input": raw, "target": target, "pred": "", "pred_ids": None,
-                                    "error": f"encode failed: {e}"})
-                    continue
-
-                if debug:
-                    print(
-                        f"[DEBUG] sample {i} encode returned: emb_type={type(emb)} meta_keys={list(meta.keys()) if isinstance(meta, dict) else meta}")
-
-                indices = None
-                if isinstance(meta, dict):
-                    indices = meta.get("indices", None)
-
-                got_mel = None
-                mel_np = None
-                decoded_text = None
-                decoded_ids = None
-
-                if indices is not None:
-                    try:
-                        mel_hat = tok.decode_from_indices(indices, use_vocoder=False)
-                        got_mel = mel_hat
-                        try:
-                            mel_np = mel_hat.detach().cpu().numpy().tolist()
-                        except Exception:
-                            mel_np = None
-                    except Exception as e:
-                        if debug:
-                            print("[DEBUG] decode_from_indices failed:", e)
-                        got_mel = None
-
-                    quantized = None
-                    try:
-                        G, L = tok.rvq.groups, tok.rvq.levels
-                        cb_device = tok.rvq.codebooks.device
-                        B, Tq = indices[0][0].shape
-                        if hasattr(tok.rvq, "group_dim"):
-                            group_dim = tok.rvq.group_dim
-                        else:
-                            group_dim = int(getattr(tok.rvq, "dim", tok.embed_dim) // G)
-                        group_embs = []
-                        for g in range(G):
-                            grp_sum = torch.zeros((B, Tq, int(group_dim)), device=cb_device,
-                                                  dtype=tok.rvq.codebooks.dtype)
-                            for l in range(L):
-                                idx_flat = indices[g][l].to(cb_device).reshape(-1)
-                                cb = tok.rvq.codebooks[g, l]
-                                chosen = cb[idx_flat].view(B, Tq, -1)
-                                grp_sum = grp_sum + chosen
-                            group_embs.append(grp_sum)
-                        quantized = torch.cat(group_embs, dim=-1).to(self.device)  # (B, Tq, embed_dim)
-                        if debug:
-                            print(f"[DEBUG] quantized shape {quantized.shape}")
-                    except Exception as e_q:
-                        quantized = None
-                        if debug:
-                            print("[DEBUG] quantized reconstruction failed:", e_q)
-
-                    if quantized is not None:
-                        head = getattr(self, "index_to_vocab_head", None)
-                        if head is None and debug:
-                            print("[DEBUG] index_to_vocab_head not found on self")
-                        if head is not None:
-                            try:
-                                head = head.to(self.device)
-                                logits = head(quantized)  # (B, Tq, V)
-                                ids = logits.argmax(dim=-1).cpu().tolist()
-                                decoded_ids = ids[0] if isinstance(ids, list) and len(ids) > 0 else ids
-                                text_tok = getattr(self, "text_tokenizer", None) or getattr(self, "hf_text_tokenizer",
-                                                                                            None)
-                                if text_tok is not None and hasattr(text_tok, "decode"):
-                                    try:
-                                        decoded_text = text_tok.decode([int(x) for x in decoded_ids],
-                                                                       skip_special_tokens=True)
-                                    except Exception:
-                                        try:
-                                            decoded_text = text_tok.decode(decoded_ids, skip_special_tokens=True)
-                                        except Exception:
-                                            decoded_text = " ".join(map(str, decoded_ids))
-                                else:
-                                    decoded_text = " ".join(map(str, decoded_ids))
-                            except Exception as e_map:
-                                if debug:
-                                    print("[DEBUG] quantized->vocab mapping failed:", e_map)
-                                decoded_text = None
-                                decoded_ids = None
-
-                if decoded_ids is None:
-                    try:
-                        emb_tensor = None
-                        if isinstance(emb, torch.Tensor):
-                            emb_tensor = emb.to(self.device)
-                        else:
-                            try:
-                                emb_tensor = torch.tensor(np.asarray(emb), dtype=torch.float32, device=self.device)
-                            except Exception:
-                                emb_tensor = None
-
-                        if emb_tensor is not None:
-                            if emb_tensor.dim() == 2:
-                                emb_tensor = emb_tensor.unsqueeze(1)
-                            head = getattr(self, "index_to_vocab_head", None)
-                            if head is not None:
-                                try:
-                                    head = head.to(self.device)
-                                    logits_c = head(emb_tensor)  # (B, T, V)
-                                    ids_c = logits_c.argmax(dim=-1).cpu().tolist()
-                                    decoded_ids = ids_c[0] if isinstance(ids_c, list) and len(ids_c) > 0 else ids_c
-                                    text_tok = getattr(self, "text_tokenizer", None) or getattr(self,
-                                                                                                "hf_text_tokenizer",
-                                                                                                None)
-                                    if text_tok is not None and hasattr(text_tok, "decode"):
-                                        try:
-                                            decoded_text = text_tok.decode([int(x) for x in decoded_ids],
-                                                                           skip_special_tokens=True)
-                                        except Exception:
-                                            try:
-                                                decoded_text = text_tok.decode(decoded_ids, skip_special_tokens=True)
-                                            except Exception:
-                                                decoded_text = " ".join(map(str, decoded_ids))
-                                    else:
-                                        decoded_text = " ".join(map(str, decoded_ids))
-                                    if debug:
-                                        print("[DEBUG] used continuous-emb fallback for ids")
-                                except Exception as e_head:
-                                    if debug:
-                                        print("[DEBUG] head on continuous emb failed:", e_head)
-                                    decoded_ids = None
-                                    decoded_text = None
-                    except Exception:
-                        decoded_ids = None
-                        decoded_text = None
-
-                pred_text_final = decoded_text if decoded_text is not None else ""
-                pred_ids_final = decoded_ids if decoded_ids is not None else None
-
-                wave_np = None
-                try:
-                    if got_mel is not None and hasattr(tok, "refiner") and hasattr(tok, "flow"):
-                        B = got_mel.shape[0]
-                        z_sample = torch.randn(B, 1, got_mel.shape[-1], device=got_mel.device)
-                        coarse = tok.flow.reverse(z_sample) if hasattr(tok.flow, "reverse") else None
-                        if coarse is not None and hasattr(tok, "refiner"):
-                            try:
-                                wave = tok.refiner(got_mel, coarse)
-                                wave_np = wave.detach().cpu().numpy().tolist()
-                            except Exception:
-                                wave_np = None
-                except Exception:
-                    wave_np = None
-
-                samples.append({
-                    "input": raw if not hasattr(raw, "tolist") else raw.tolist(),
-                    "target": target,
-                    "mel_output": mel_np if return_mel else None,
-                    "wave_output": wave_np,
-                    "decoded_ids": decoded_ids,
-                    "decoded_text": decoded_text,
-                    "pred": pred_text_final,
-                    "pred_ids": pred_ids_final
-                })
-
-        return samples
+        print("[Runner] Text-mode LM training complete. best_val_token_loss=", best_val_loss)
+        return None
 
     def _make_pythonic(self, obj):
         if obj is None:
             return None
         if isinstance(obj, (str, bool, int, float)):
             return obj
-
         try:
             if 'torch' in globals() and isinstance(obj, _torch.Tensor):
                 if obj.numel() == 1:
@@ -7096,7 +6782,6 @@ class MagicTrainer:
                 return obj.detach().cpu().tolist()
         except Exception:
             pass
-
         try:
             if isinstance(obj, _np.generic):
                 return obj.item()
@@ -7104,32 +6789,27 @@ class MagicTrainer:
                 return obj.tolist()
         except Exception:
             pass
-
         try:
             if isinstance(obj, (bytes, bytearray)):
                 return obj.decode("utf-8", errors="replace")
         except Exception:
             pass
-
         try:
             if isinstance(obj, dict):
                 return {str(k): self._make_pythonic(v) for k, v in obj.items()}
         except Exception:
             pass
-
         try:
             if isinstance(obj, (list, tuple, set)):
                 return [self._make_pythonic(x) for x in list(obj)]
         except Exception:
             pass
-
         try:
             tolist = getattr(obj, "tolist", None)
             if callable(tolist):
                 return self._make_pythonic(tolist())
         except Exception:
             pass
-
         try:
             return str(obj)
         except Exception:
@@ -7148,7 +6828,6 @@ class MagicTrainer:
                 if pred_ids is None:
                     pred_ids = s.get("decoded_ids", None)
                 pred_ids = self._make_pythonic(pred_ids)
-
                 print("  >>> SAMPLE", i)
                 try:
                     print("      INPUT :", json.dumps(inp, ensure_ascii=False))
@@ -7177,7 +6856,6 @@ class MagicTrainer:
                     safe_samples.append(str(s))
                 except Exception:
                     safe_samples.append({"_error": "unserializable_sample"})
-
         try:
             print("__GUI_SAMPLES__:" + json.dumps(safe_samples, ensure_ascii=False), flush=True)
         except Exception:
@@ -7189,7 +6867,6 @@ class MagicTrainer:
                         print("__GUI_SAMPLES__:" + str(s), flush=True)
                     except Exception:
                         print("__GUI_SAMPLES__: <unserializable sample>", flush=True)
-
         try:
             self._pretty_print_samples(safe_samples)
         except Exception:
@@ -7198,1198 +6875,6 @@ class MagicTrainer:
                     print(f"  >>> SAMPLE {i} (fallback):", s)
                 except Exception:
                     print(f"  >>> SAMPLE {i} (fallback): <unserializable>")
-
-    # noinspection PyArgumentList
-    def _train_seq2seq(self, X_train_np, y_train_arr, X_val_np, y_val_arr, X_test_np, y_test_arr,
-                       input_proj, embed_tokens, model_d_model):
-        tokenizer = getattr(self, "tokenizer", None) or getattr(self.model, "tokenizer", None)
-        if tokenizer is None:
-            tokenizer = MagicTokenizer(transformer=getattr(self.model, "transformer", None))
-            self.tokenizer = tokenizer
-
-        vocab_size = getattr(tokenizer, "vocab_size", None)
-        if vocab_size is None and hasattr(tokenizer, "get_vocab_size"):
-            try:
-                vocab_size = int(tokenizer.get_vocab_size())
-            except Exception:
-                vocab_size = 30000
-        if vocab_size is None:
-            vocab_size = 30000
-        lm_vocab_size = vocab_size
-
-        tied = False
-        if embed_tokens is not None and hasattr(embed_tokens, "weight"):
-            try:
-                mvocab, md = embed_tokens.weight.shape
-                if mvocab == lm_vocab_size and md == model_d_model:
-                    tied = True
-            except Exception:
-                pass
-
-        lm_head = torch.nn.Linear(model_d_model, lm_vocab_size, bias=False).to(self.device)
-        if tied:
-            lm_head.weight = embed_tokens.weight
-
-        class TabToTextDataset(Dataset):
-            def __init__(self, X_np, y_texts):
-                # X_np may be numeric (tabular / images) or string list if user supplies text as input
-                self.X = X_np
-                self.y = list(map(str, y_texts))
-
-            def __len__(self): return len(self.X)
-
-            def __getitem__(self, i): return self.X[i], self.y[i]
-
-        def collate_tab_text(batch):
-            first = batch[0][0]
-            if isinstance(first, str):
-                batch_X = [b[0] for b in batch]
-            else:
-                batch_X_np = np.array([b[0] for b in batch], dtype=np.float32)
-                batch_X = torch.tensor(batch_X_np, dtype=torch.float32, device=self.device)
-            texts = [b[1] for b in batch]
-            tok_out = self.safe_tokenize(tokenizer, texts, max_length=self.max_seq_len)
-            input_ids = tok_out["input_ids"]
-            attn = tok_out.get("attention_mask")
-            return batch_X, input_ids, attn, texts
-
-        train_loader = DataLoader(TabToTextDataset(X_train_np, y_train_arr),
-                                  batch_size=self.batch_size, shuffle=True, collate_fn=collate_tab_text)
-        val_loader = DataLoader(TabToTextDataset(X_val_np, y_val_arr),
-                                batch_size=max(1, self.batch_size // 2), shuffle=False, collate_fn=collate_tab_text)
-        test_loader = DataLoader(TabToTextDataset(X_test_np, y_test_arr),
-                                 batch_size=max(1, self.batch_size // 2), shuffle=False, collate_fn=collate_tab_text)
-
-        if getattr(self, "pretrained_load_report", None):
-            try:
-                self._apply_pretrained_states(self.pretrained_load_report,
-                                              input_proj=input_proj,
-                                              lm_head=lm_head)
-            except Exception:
-                pass
-
-        meta = getattr(self.mc, "meta", {}) if hasattr(self.mc, "meta") else {}
-        finetune_tokenizer = bool(meta.get("finetune_tokenizer", True))
-        finetune_transformer = bool(meta.get("finetune_transformer", True))
-        finetune_difformers = bool(meta.get("finetune_difformers", True))
-        finetune_adapters = bool(meta.get("finetune_adapters", True))
-
-        param_groups = []
-        wd = self.weight_decay or 0.0
-        run_tr_cfg = self.run_cfg.get("training", {})
-
-        if finetune_tokenizer and tokenizer is not None:
-            try:
-                tok_params = [p for p in tokenizer.parameters() if p.requires_grad]
-                if tok_params:
-                    param_groups.append({"params": tok_params,
-                                         "lr": run_tr_cfg.get("tokenizer_lr", max(1e-4, self.lr * 2)),
-                                         "weight_decay": run_tr_cfg.get("tokenizer_weight_decay", 1e-6)})
-            except Exception:
-                pass
-
-        dif_params = []
-        tr = getattr(self.model, "transformer", None)
-        if finetune_difformers and tr is not None:
-            try:
-                dif_named = tr.get_difformer_parameter_groups() if hasattr(tr, "get_difformer_parameter_groups") else {}
-                for plist in dif_named.values():
-                    dif_params += [p for p in plist if p.requires_grad]
-            except Exception:
-                pass
-        if dif_params:
-            param_groups.append({"params": dif_params,
-                                 "lr": run_tr_cfg.get("difformer_lr", max(1e-4, self.lr * 1.5)),
-                                 "weight_decay": run_tr_cfg.get("difformer_weight_decay", 1e-6)})
-
-        other_params = []
-        if finetune_transformer and tr is not None:
-            other_params += [p for p in tr.parameters() if p.requires_grad]
-        if finetune_adapters:
-            adapters = getattr(self.model, "adapters", {})
-            for a in adapters.values():
-                other_params += [p for p in a.parameters() if p.requires_grad]
-        other_params += [p for p in lm_head.parameters() if p.requires_grad]
-        decoder_embed_module = None
-        if embed_tokens is not None and callable(getattr(embed_tokens, "__call__", None)):
-            decoder_embed_module = embed_tokens
-        else:
-            dec_mod = getattr(getattr(self.model, "transformer", None), "decoder", None)
-            if dec_mod is not None and hasattr(dec_mod, "embed_tokens"):
-                decoder_embed_module = dec_mod.embed_tokens
-
-        if decoder_embed_module is None:
-            decoder_embed_module = nn.Embedding(lm_vocab_size, model_d_model).to(self.device)
-        try:
-            if hasattr(decoder_embed_module, "parameters"):
-                other_params += [p for p in decoder_embed_module.parameters() if p.requires_grad]
-        except Exception:
-            pass
-
-        self.decoder_embed_module = decoder_embed_module
-
-        if other_params:
-            param_groups.append({"params": other_params,
-                                 "lr": run_tr_cfg.get("transformer_lr", self.lr),
-                                 "weight_decay": run_tr_cfg.get("weight_decay", wd)})
-
-        tok_embed_dim = getattr(tokenizer, "embed_dim", model_d_model)
-        tokenizer_to_decoder_proj = getattr(tokenizer, "text_proj", None)
-        if tokenizer_to_decoder_proj is None:
-            tokenizer_to_decoder_proj = nn.Linear(int(tok_embed_dim), model_d_model).to(self.device)
-            try:
-                tokenizer.text_proj = tokenizer_to_decoder_proj
-            except Exception:
-                pass
-
-        param_groups.append({"params": [p for p in tokenizer_to_decoder_proj.parameters() if p.requires_grad],
-                             "lr": run_tr_cfg.get("tokenizer_to_decoder_proj_lr", self.lr),
-                             "weight_decay": run_tr_cfg.get("tokenizer_to_decoder_proj_wd", wd)})
-
-        index_to_vocab_head = getattr(self, "index_to_vocab_head", None)
-        if index_to_vocab_head is None:
-            try:
-                tok_embed_dim_for_head = None
-                if hasattr(tokenizer, "rvq") and hasattr(tokenizer.rvq, "dim"):
-                    tok_embed_dim_for_head = int(tokenizer.rvq.dim)
-                tok_embed_dim_for_head = tok_embed_dim_for_head or int(getattr(tokenizer, "embed_dim", model_d_model))
-                index_to_vocab_head = nn.Linear(int(tok_embed_dim_for_head), int(lm_vocab_size)).to(self.device)
-                self.index_to_vocab_head = index_to_vocab_head
-            except Exception:
-                index_to_vocab_head = getattr(self, "index_to_vocab_head", None)
-
-        if index_to_vocab_head is not None:
-            param_groups.append({
-                "params": [p for p in index_to_vocab_head.parameters() if p.requires_grad],
-                "lr": run_tr_cfg.get("index_to_vocab_head_lr", self.lr),
-                "weight_decay": run_tr_cfg.get("index_to_vocab_head_wd", wd)
-            })
-
-        param_groups = self._dedupe_param_groups(param_groups)
-        if not param_groups:
-            base_params = list(input_proj.parameters()) + list(lm_head.parameters())
-            if hasattr(decoder_embed_module, "parameters"):
-                base_params += list(decoder_embed_module.parameters())
-            base_params = [p for p in base_params if p is not None]
-            if base_params:
-                param_groups = [{"params": base_params, "lr": self.lr, "weight_decay": wd}]
-
-        optimizer = torch.optim.AdamW(param_groups, lr=self.lr, weight_decay=wd)
-
-        if getattr(self, "pretrained_load_report", None):
-            try:
-                _ = self._maybe_load_optimizer_state(self.pretrained_load_report, optimizer)
-            except Exception:
-                pass
-
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=2)
-        scaler = torch.cuda.amp.GradScaler(enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available()))
-
-        ignore_index = -100
-        pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
-        best_metric = float("inf")
-
-        total_batches_all_epochs = max(1, self.epochs * max(1, len(train_loader)))
-        completed_batches = 0
-
-        tok_align_weight = float(run_tr_cfg.get("tokenizer_align_weight", 1.0))
-        idx_head_weight = float(run_tr_cfg.get("index_to_vocab_head_weight", 1.0))
-
-        for ep in range(1, self.epochs + 1):
-            if finetune_transformer:
-                self.model.train()
-            else:
-                self.model.eval()
-            input_proj.train()
-            lm_head.train()
-            tokenizer_to_decoder_proj.train()
-            if finetune_tokenizer:
-                tokenizer.train()
-            if index_to_vocab_head is not None:
-                index_to_vocab_head.train()
-
-            total_loss, total_tokens = 0.0, 0
-            optimizer.zero_grad()
-            eval_examples = []
-
-            for step, (batch_X, dec_input_ids, dec_attn, orig_texts) in enumerate(train_loader):
-                if isinstance(batch_X, torch.Tensor):
-                    batch_X = batch_X.to(self.device)
-
-                if not isinstance(dec_input_ids, torch.Tensor):
-                    try:
-                        dec_input_ids = torch.tensor(np.array(dec_input_ids), dtype=torch.long, device=self.device)
-                    except Exception:
-                        dec_input_ids = torch.tensor(dec_input_ids, dtype=torch.long, device=self.device)
-                else:
-                    dec_input_ids = dec_input_ids.detach().clone().to(self.device)
-
-                dec_attn_mask = self._prep_mask(dec_attn)
-
-                enc_h = None
-                enc_meta = None
-                try:
-                    tok = getattr(self, "tokenizer", None) or getattr(self.model, "tokenizer", None)
-                    if tok is not None and hasattr(tok, "encode"):
-                        if isinstance(batch_X, list) and all(isinstance(x, str) for x in batch_X):
-                            enc_h, enc_meta = tok.encode(batch_X, modality="text", structured_dropout_p=0.0)
-                        else:
-                            enc_h, enc_meta = tok.encode(batch_X, modality="tabular", structured_dropout_p=0.0)
-                    else:
-                        enc_inp = input_proj(batch_X).unsqueeze(1)
-                        enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None, return_dict=True)
-                        enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                        if enc_h is None:
-                            enc_h = enc_out.get("last_hidden_state", None)
-                    if isinstance(enc_h, torch.Tensor):
-                        enc_h = enc_h.to(self.device)
-                    if enc_meta is None:
-                        enc_meta = {}
-                except Exception:
-                    try:
-                        enc_inp = input_proj(batch_X).unsqueeze(1)
-                        enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None, return_dict=True)
-                        enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                        if enc_h is None:
-                            enc_h = enc_out.get("last_hidden_state", None)
-                        if isinstance(enc_h, torch.Tensor):
-                            enc_h = enc_h.to(self.device)
-                        enc_meta = {}
-                    except Exception:
-                        enc_h = None
-                        enc_meta = None
-
-                vocab_head_loss = None
-                try:
-                    if enc_meta is not None and isinstance(enc_meta, dict) and "indices" in enc_meta and enc_meta[
-                        "indices"] is not None:
-                        indices = enc_meta["indices"]  # expected List[groups][levels] of (B,T) LongTensor
-                        rvq = tokenizer.rvq
-                        G, L = rvq.groups, rvq.levels
-                        cb_device = rvq.codebooks.device if hasattr(rvq, "codebooks") else self.device
-                        B, Tq = indices[0][0].shape
-                        if hasattr(rvq, "group_dim"):
-                            group_dim = rvq.group_dim
-                        else:
-                            try:
-                                cb0 = rvq.codebooks[0, 0]
-                                group_dim = cb0.shape[-1]
-                            except Exception:
-                                group_dim = int(rvq.dim // G) if hasattr(rvq, "dim") else int(
-                                    tok_embed_dim_for_head // G)
-                        group_embs = []
-                        for g in range(G):
-                            grp_sum = torch.zeros((B, Tq, int(group_dim)), device=cb_device, dtype=rvq.codebooks.dtype)
-                            for l in range(L):
-                                idx_flat = indices[g][l].to(cb_device).reshape(-1)
-                                cb = rvq.codebooks[g, l]  # (K, group_dim)
-                                chosen = cb[idx_flat].view(B, Tq, -1)
-                                grp_sum = grp_sum + chosen
-                            group_embs.append(grp_sum)
-                        quantized = torch.cat(group_embs, dim=-1)  # (B, Tq, embed_dim)
-                        quantized = quantized.to(self.device)
-
-                        labels = dec_input_ids[:, 1:].contiguous()  # (B, L_dec)
-                        L_dec = labels.size(1)
-                        if quantized.size(1) != L_dec:
-                            q = quantized.permute(0, 2, 1)  # (B, C, Tq)
-                            q_up = torch.nn.functional.interpolate(q, size=L_dec, mode="linear", align_corners=False)
-                            quant_aligned = q_up.permute(0, 2, 1)  # (B, L_dec, C)
-                        else:
-                            quant_aligned = quantized  # (B, L_dec, C)
-
-                        head = getattr(self, "index_to_vocab_head", None)
-                        if head is not None:
-                            logits_idx = head(quant_aligned)  # (B, L_dec, V)
-                            logits_step_idx = logits_idx.contiguous()
-                            labels_mask_idx = labels == pad_id
-                            labels_masked_idx = labels.masked_fill(labels_mask_idx, ignore_index)
-                            vocab_head_loss = F.cross_entropy(logits_step_idx.view(-1, logits_step_idx.size(-1)),
-                                                              labels_masked_idx.view(-1), ignore_index=ignore_index)
-                except Exception:
-                    vocab_head_loss = None
-
-                dec_emb = decoder_embed_module(dec_input_ids)
-                with torch.cuda.amp.autocast(
-                        enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available())):
-                    dec_out = self.model.transformer.run_decoder(dec_emb, dec_attn_mask,
-                                                                 encoder_hidden_states=enc_h,
-                                                                 encoder_attention_mask=None,
-                                                                 return_dict=True)
-                    last_hidden = dec_out.get("last_hidden_state", dec_out.get("hidden_states", None))
-                    logits = lm_head(last_hidden)
-
-                    labels = dec_input_ids[:, 1:].contiguous()
-                    logits_step = logits[:, :-1, :].contiguous()
-                    labels_mask = labels == pad_id
-                    labels_masked = labels.masked_fill(labels_mask, ignore_index)
-                    loss_ce = F.cross_entropy(logits_step.view(-1, logits_step.size(-1)),
-                                              labels_masked.view(-1), ignore_index=ignore_index)
-                    scaled_ce = loss_ce / max(1, self.grad_accum)
-
-                tok_align_loss = 0.0
-                if enc_h is not None:
-                    try:
-                        proj = tokenizer_to_decoder_proj(enc_h)  # [B, T_enc, model_d_model]
-
-                        dec_emb_for_align = dec_emb  # [B, L_dec, D]
-
-                        T_enc = proj.size(1)
-                        L_dec = dec_emb_for_align.size(1)
-                        if T_enc == L_dec:
-                            tok_align_loss = F.mse_loss(proj, dec_emb_for_align)
-                        else:
-                            proj_mean = proj.mean(dim=1)
-                            dec_mean = dec_emb_for_align.mean(dim=1)
-                            tok_align_loss = F.mse_loss(proj_mean, dec_mean)
-                    except Exception:
-                        tok_align_loss = 0.0
-
-                total_step_loss = loss_ce + tok_align_weight * tok_align_loss
-                if vocab_head_loss is not None:
-                    total_step_loss = total_step_loss + idx_head_weight * vocab_head_loss
-
-                if getattr(self, "detailed_eval_jsonl", False) and len(eval_examples) < 20:
-                    try:
-                        pred_ids = logits_step.argmax(dim=-1)[0].cpu().tolist()
-                        label_ids = labels_masked[0].cpu().tolist()
-                        eval_examples.append({"pred_ids": pred_ids, "label_ids": label_ids})
-                    except Exception:
-                        pass
-
-                scaler.scale(total_step_loss / max(1, self.grad_accum)).backward()
-                n_tokens = int((labels_masked != ignore_index).sum().item())
-                total_loss += float(loss_ce.item()) * max(1, n_tokens)
-                total_tokens += max(1, n_tokens)
-
-                if (step + 1) % self.grad_accum == 0:
-                    scaler.unscale_(optimizer)
-                    try:
-                        all_opt_params = []
-                        for g in optimizer.param_groups:
-                            all_opt_params += [p for p in g["params"] if p is not None]
-                        if all_opt_params:
-                            clip_grad_norm_(all_opt_params, max_norm=run_tr_cfg.get("max_grad_norm", 1.0))
-                    except Exception:
-                        pass
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad()
-
-                completed_batches += 1
-                try:
-                    frac = float(completed_batches) / float(total_batches_all_epochs)
-                    print(f"__GUI_PROGRESS__:{frac}", flush=True)
-                except Exception:
-                    pass
-
-            avg_token_loss = (total_loss / total_tokens) if total_tokens > 0 else float("inf")
-            train_ppl = math.exp(avg_token_loss) if avg_token_loss < 100 else float("inf")
-
-            saved_requires = [p.requires_grad for p in self.model.parameters()]
-            for p in self.model.parameters(): p.requires_grad = False
-            self.model.eval()
-            tokenizer.eval()
-            if index_to_vocab_head is not None:
-                index_to_vocab_head.eval()
-            val_loss, val_tokens, val_examples = 0.0, 0, []
-
-            with torch.no_grad():
-                for batch_X, dec_input_ids, dec_attn, _ in val_loader:
-                    if isinstance(batch_X, torch.Tensor):
-                        batch_X = batch_X.to(self.device)
-                    if not isinstance(dec_input_ids, torch.Tensor):
-                        try:
-                            dec_input_ids = torch.tensor(np.array(dec_input_ids), dtype=torch.long, device=self.device)
-                        except Exception:
-                            dec_input_ids = torch.tensor(dec_input_ids, dtype=torch.long, device=self.device)
-                    else:
-                        dec_input_ids = dec_input_ids.detach().clone().to(self.device)
-                    dec_attn_mask = self._prep_mask(dec_attn)
-
-                    enc_h = None
-                    try:
-                        tok = getattr(self, "tokenizer", None) or getattr(self.model, "tokenizer", None)
-                        if tok is not None and hasattr(tok, "encode"):
-                            if isinstance(batch_X, list) and all(isinstance(x, str) for x in batch_X):
-                                enc_h, _ = tok.encode(batch_X, modality="text", structured_dropout_p=0.0)
-                            else:
-                                enc_h, _ = tok.encode(batch_X, modality="tabular", structured_dropout_p=0.0)
-                        else:
-                            enc_inp = input_proj(batch_X).unsqueeze(1)
-                            enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None, return_dict=True)
-                            enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                            if enc_h is None:
-                                enc_h = enc_out.get("last_hidden_state", None)
-                    except Exception:
-                        try:
-                            enc_inp = input_proj(batch_X).unsqueeze(1)
-                            enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None, return_dict=True)
-                            enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                            if enc_h is None:
-                                enc_h = enc_out.get("last_hidden_state", None)
-                        except Exception:
-                            enc_h = None
-
-                    dec_emb = decoder_embed_module(dec_input_ids)
-                    dec_out = self.model.transformer.run_decoder(dec_emb, self._prep_mask(dec_attn),
-                                                                 encoder_hidden_states=enc_h,
-                                                                 encoder_attention_mask=None,
-                                                                 return_dict=True)
-                    last_hidden = dec_out.get("last_hidden_state", dec_out.get("hidden_states", None))
-                    logits = lm_head(last_hidden)
-
-                    if logits.size(1) >= dec_input_ids.size(1):
-                        lstep = logits[:, :-1, :].contiguous()
-                        labels = dec_input_ids[:, 1:].contiguous()
-                    else:
-                        L = min(logits.size(1), dec_input_ids.size(1) - 1)
-                        lstep = logits[:, :L, :].contiguous()
-                        labels = dec_input_ids[:, 1:1 + L].contiguous()
-
-                    labels_masked = labels.masked_fill(labels == pad_id, ignore_index)
-                    try:
-                        loss = F.cross_entropy(lstep.view(-1, lstep.size(-1)), labels_masked.view(-1),
-                                               ignore_index=ignore_index, reduction="sum")
-                    except Exception:
-                        loss = F.cross_entropy(lstep.view(-1, lstep.size(-1)), labels_masked.view(-1),
-                                               ignore_index=ignore_index)
-                    val_loss += float(loss.item())
-                    val_tokens += int((labels_masked != ignore_index).sum().item())
-
-                    if getattr(self, "detailed_eval_jsonl", False) and len(val_examples) < 20:
-                        try:
-                            pred_ids = lstep.argmax(dim=-1)[0].cpu().tolist()
-                            val_examples.append({"pred_ids": pred_ids, "label_ids": labels_masked[0].cpu().tolist()})
-                        except Exception:
-                            pass
-
-            val_avg_token_loss = (val_loss / val_tokens) if val_tokens > 0 else float("inf")
-            val_ppl = math.exp(val_avg_token_loss) if val_avg_token_loss < 100 else float("inf")
-
-            try:
-                scheduler.step(val_avg_token_loss)
-            except Exception:
-                pass
-
-            if val_avg_token_loss < best_metric:
-                best_metric = val_avg_token_loss
-                try:
-                    best_path = os.path.join(self.ckpt_dir, f"best_seq2seq_ep{ep}.pt")
-                    save_dict = {
-                        "model_state": self.model.state_dict(),
-                        "input_proj": input_proj.state_dict(),
-                        "lm_head": lm_head.state_dict(),
-                        "tokenizer_proj": tokenizer_to_decoder_proj.state_dict(),
-                        "optimizer": optimizer.state_dict()
-                    }
-                    if getattr(self, "index_to_vocab_head", None) is not None:
-                        save_dict["index_to_vocab_head"] = self.index_to_vocab_head.state_dict()
-                    self._atomic_torch_save(save_dict, best_path)
-                except Exception:
-                    pass
-
-            for p, v in zip(self.model.parameters(), saved_requires):
-                p.requires_grad = v
-
-            try:
-                lr = optimizer.param_groups[0].get("lr", None)
-            except Exception:
-                lr = None
-            try:
-                opt_grad_params = []
-                for g in optimizer.param_groups:
-                    opt_grad_params += [p for p in g["params"] if hasattr(p, "grad") and p.grad is not None]
-                grad_norm = float(self._compute_grad_norm(opt_grad_params)) if opt_grad_params else None
-            except Exception:
-                grad_norm = None
-
-            metrics = {
-                "epoch": ep,
-                "train_ppl": float(train_ppl),
-                "val_ppl": float(val_ppl),
-                "train_loss_token": float(avg_token_loss),
-                "val_loss_token": float(val_avg_token_loss),
-                "lr": float(lr) if lr is not None else None,
-                "grad_norm": float(grad_norm) if grad_norm is not None else None,
-                "batch_size": int(self.batch_size),
-            }
-
-            print(
-                f"[Runner][Epoch {ep}/{self.epochs}] train_ppl={train_ppl:.3f} val_ppl={val_ppl:.3f} lr={lr} grad_norm={grad_norm}")
-
-            try:
-                print("__GUI_METRIC__:" + json.dumps({"name": "epoch", "value": ep}), flush=True)
-                print("__GUI_METRIC__:" + json.dumps({"name": "train_ppl", "value": float(train_ppl)}), flush=True)
-                print("__GUI_METRIC__:" + json.dumps({"name": "val_ppl", "value": float(val_ppl)}), flush=True)
-                if lr is not None:
-                    print("__GUI_METRIC__:" + json.dumps({"name": "lr", "value": float(lr)}), flush=True)
-                if grad_norm is not None:
-                    print("__GUI_METRIC__:" + json.dumps({"name": "grad_norm", "value": float(grad_norm)}), flush=True)
-                print("__GUI_METRIC__:" + json.dumps({"name": "batch_size", "value": int(self.batch_size)}), flush=True)
-            except Exception:
-                pass
-
-            if getattr(self, "detailed_eval_jsonl", False):
-                try:
-                    all_examples = eval_examples + val_examples
-                    if all_examples:
-                        self.write_detailed_eval(all_examples)
-                except Exception as e:
-                    print("[Runner][WARN] write_detailed_eval failed:", e)
-
-            if ep % getattr(self, "save_freq", 1) == 0 or ep == self.epochs:
-                try:
-                    cp_path = os.path.join(self.ckpt_dir, f"epoch_{ep}_seq2seq.pt")
-                    save_dict = {
-                        "model_state": self.model.state_dict(),
-                        "input_proj": input_proj.state_dict(),
-                        "lm_head": lm_head.state_dict(),
-                        "tokenizer_proj": tokenizer_to_decoder_proj.state_dict(),
-                        "optimizer": optimizer.state_dict()
-                    }
-                    if getattr(self, "index_to_vocab_head", None) is not None:
-                        save_dict["index_to_vocab_head"] = self.index_to_vocab_head.state_dict()
-                    self._atomic_torch_save(save_dict, cp_path)
-                except Exception as e:
-                    print("[Runner][WARN] failed to save epoch seq2seq checkpoint:", e)
-
-            try:
-                samples = self._show_random_samples_seq_with_robust_decode(
-                    n=5, prefer_val=True,
-                    X_train=X_train_np, y_train=y_train_arr,
-                    X_val=X_val_np, y_val=y_val_arr,
-                )
-
-                for s in samples:
-                    if ("pred" not in s or s.get("pred") is None) and s.get("decoded_text") is not None:
-                        s["pred"] = s.get("decoded_text")
-                    if ("pred_ids" not in s or s.get("pred_ids") is None) and s.get("decoded_ids") is not None:
-                        s["pred_ids"] = s.get("decoded_ids")
-
-                self._safe_emit_samples(samples)
-            except Exception as e:
-                print("[Runner][WARN] seq2seq sample display failed:", e)
-
-        print("[Runner] Seq2seq training complete. best_val_metric(token-loss)=", best_metric)
-
-    # noinspection PyArgumentList
-    def _train_tabular(self, X_train_np, y_train_arr, X_val_np, y_val_arr, X_test_np, y_test_arr, input_proj,
-                       embed_tokens, model_d_model, unique_labels):
-
-
-        num_labels = len(unique_labels)
-        if num_labels > self.max_safe_labels:
-            raise RuntimeError(
-                f"Detected {num_labels} unique labels which is > max_safe_label_vocab ({self.max_safe_labels}). "
-                "Attach a tokenizer or reduce label cardinality.")
-
-        # simple token mapping (reserve 0..2 for special tokens)
-        label_to_token = {int(l): 3 + i for i, l in enumerate(unique_labels)}
-        token_to_label = {v: k for k, v in label_to_token.items()}
-        num_label_tokens = len(unique_labels)
-        label_vocab_size = 3 + num_label_tokens
-
-        lm_vocab_size = label_vocab_size
-        tied = False
-        if embed_tokens is not None and hasattr(embed_tokens, "weight"):
-            try:
-                mvocab, md = embed_tokens.weight.shape
-                if md == model_d_model and mvocab >= label_vocab_size:
-                    lm_vocab_size = mvocab
-                    tied = True
-            except Exception:
-                pass
-
-        lm_head = nn.Linear(model_d_model, lm_vocab_size, bias=False).to(self.device)
-        if tied:
-            try:
-                lm_head.weight = embed_tokens.weight
-                print("[Runner] LM head tied to provided embed_tokens.")
-            except Exception:
-                pass
-        else:
-            print("[Runner] Created untied LM head. lm_vocab_size=", lm_vocab_size)
-
-        if getattr(self, "pretrained_load_report", None):
-            try:
-                applied = self._apply_pretrained_states(self.pretrained_load_report, input_proj=input_proj,
-                                                        lm_head=lm_head)
-                if applied:
-                    print("[Runner] Applied pretrained states to tabular components:", applied)
-            except Exception:
-                pass
-
-        meta = getattr(self.mc, "meta", {}) if hasattr(self, "mc") else {}
-        finetune_transformer = bool(meta.get("finetune_transformer", True))
-        finetune_tokenizer = bool(meta.get("finetune_tokenizer", True))
-        finetune_difformers = bool(meta.get("finetune_difformers", True))
-        finetune_adapters = bool(meta.get("finetune_adapters", True))
-
-        X_train_t = torch.tensor(X_train_np, dtype=torch.float32)
-        y_train_t = torch.tensor(y_train_arr, dtype=torch.long)
-        X_val_t = torch.tensor(X_val_np, dtype=torch.float32)
-        y_val_t = torch.tensor(y_val_arr, dtype=torch.long)
-        X_test_t = torch.tensor(X_test_np, dtype=torch.float32)
-        y_test_t = torch.tensor(y_test_arr, dtype=torch.long)
-
-        train_ds = TensorDataset(X_train_t, y_train_t)
-        val_ds = TensorDataset(X_val_t, y_val_t)
-        test_ds = TensorDataset(X_test_t, y_test_t)
-        train_loader = DataLoader(train_ds, batch_size=self.batch_size, shuffle=True)
-        val_loader = DataLoader(val_ds, batch_size=max(1, self.batch_size // 2), shuffle=False)
-        test_loader = DataLoader(test_ds, batch_size=max(1, self.batch_size // 2), shuffle=False)
-
-        param_groups = []
-        run_tr_cfg = self.run_cfg.get("training", {}) if getattr(self, "run_cfg", None) else {}
-        wd = self.weight_decay or 0.0
-
-        tokenizer = getattr(self, "tokenizer", None) or getattr(self.model, "tokenizer", None)
-        if finetune_tokenizer and tokenizer is not None:
-            try:
-                tok_params = [p for p in tokenizer.parameters() if p.requires_grad]
-                if tok_params:
-                    param_groups.append({"params": tok_params,
-                                         "lr": run_tr_cfg.get("tokenizer_lr", max(1e-4, self.lr * 2)),
-                                         "weight_decay": run_tr_cfg.get("tokenizer_weight_decay", 1e-6)})
-            except Exception:
-                pass
-
-        dif_params = []
-        tr = getattr(self.model, "transformer", None)
-        if finetune_difformers and tr is not None:
-            try:
-                dif_named = tr.get_difformer_parameter_groups() if hasattr(tr, "get_difformer_parameter_groups") else {}
-                for plist in dif_named.values():
-                    dif_params += [p for p in plist if p.requires_grad]
-            except Exception:
-                pass
-        if dif_params:
-            param_groups.append({"params": dif_params,
-                                 "lr": run_tr_cfg.get("difformer_lr", max(1e-4, self.lr * 1.5)),
-                                 "weight_decay": run_tr_cfg.get("difformer_weight_decay", 1e-6)})
-
-        other_params = []
-        if finetune_transformer and tr is not None:
-            other_params += [p for p in tr.parameters() if p.requires_grad]
-        if finetune_adapters:
-            adapters = getattr(self.model, "adapters", {})
-            for a in adapters.values():
-                other_params += [p for p in a.parameters() if p.requires_grad]
-        other_params += [p for p in lm_head.parameters() if p.requires_grad]
-        other_params += [p for p in input_proj.parameters() if p.requires_grad]
-        if other_params:
-            param_groups.append({"params": other_params,
-                                 "lr": run_tr_cfg.get("transformer_lr", self.lr),
-                                 "weight_decay": run_tr_cfg.get("weight_decay", wd)})
-
-        tok_embed_dim = int(getattr(tokenizer, "embed_dim", model_d_model))
-        tokenizer_to_decoder_proj = getattr(tokenizer, "text_proj", None)
-        if tokenizer_to_decoder_proj is None:
-            tokenizer_to_decoder_proj = nn.Linear(tok_embed_dim, model_d_model).to(self.device)
-            try:
-                tokenizer.text_proj = tokenizer_to_decoder_proj
-            except Exception:
-                pass
-        param_groups.append({"params": [p for p in tokenizer_to_decoder_proj.parameters() if p.requires_grad],
-                             "lr": run_tr_cfg.get("tokenizer_to_decoder_proj_lr", self.lr),
-                             "weight_decay": run_tr_cfg.get("tokenizer_to_decoder_proj_wd", wd)})
-
-        index_to_vocab_head = getattr(self, "index_to_vocab_head", None)
-        if index_to_vocab_head is None:
-            try:
-                tok_embed_dim_for_head = None
-                if tokenizer is not None and hasattr(tokenizer, "rvq") and hasattr(tokenizer.rvq, "dim"):
-                    tok_embed_dim_for_head = int(tokenizer.rvq.dim)
-                tok_embed_dim_for_head = tok_embed_dim_for_head or tok_embed_dim
-                index_to_vocab_head = nn.Linear(int(tok_embed_dim_for_head), int(lm_vocab_size)).to(self.device)
-                self.index_to_vocab_head = index_to_vocab_head
-            except Exception:
-                index_to_vocab_head = getattr(self, "index_to_vocab_head", None)
-        if index_to_vocab_head is not None:
-            param_groups.append({"params": [p for p in index_to_vocab_head.parameters() if p.requires_grad],
-                                 "lr": run_tr_cfg.get("index_to_vocab_head_lr", self.lr),
-                                 "weight_decay": run_tr_cfg.get("index_to_vocab_head_wd", wd)})
-
-        param_groups = self._dedupe_param_groups(param_groups)
-        if not param_groups:
-            base_params = [p for p in (list(input_proj.parameters()) + list(lm_head.parameters())) if p.requires_grad]
-            if base_params:
-                param_groups = [{"params": base_params, "lr": self.lr, "weight_decay": wd}]
-
-        optimizer = torch.optim.AdamW(param_groups, lr=self.lr, weight_decay=wd)
-
-        if getattr(self, "pretrained_load_report", None):
-            try:
-                _ = self._maybe_load_optimizer_state(self.pretrained_load_report, optimizer)
-            except Exception:
-                pass
-
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
-        scaler = torch.cuda.amp.GradScaler(enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available()))
-
-        ignore_index = -100
-        pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
-        best_metric = -1.0  # best validation accuracy
-
-        total_batches_all_epochs = max(1, self.epochs * max(1, len(train_loader)))
-        completed_batches = 0
-
-        tok_align_weight = float(run_tr_cfg.get("tokenizer_align_weight", 1.0))
-        idx_head_weight = float(run_tr_cfg.get("index_to_vocab_head_weight", 1.0))
-
-        def _show_random_samples_tabular(n=5, prefer_val=True):
-            pool_X = X_val_np if prefer_val and len(X_val_np) > 0 else X_train_np
-            pool_y = y_val_arr if prefer_val and len(y_val_arr) > 0 else y_train_arr
-            if pool_X is None or len(pool_X) == 0:
-                return []
-            idxs = random.sample(range(len(pool_X)), min(n, len(pool_X)))
-            saved_requires = [p.requires_grad for p in self.model.parameters()]
-            saved_mode = self.model.training
-            samples = []
-            try:
-                for p in self.model.parameters(): p.requires_grad = False
-                self.model.eval()
-                for i in idxs:
-                    xb = torch.tensor(pool_X[i], dtype=torch.float32, device=self.device).unsqueeze(0)
-                    y_true = int(pool_y[i])
-                    with torch.no_grad(), torch.cuda.amp.autocast(
-                            enabled=(str(self.device).startswith("cuda") and torch.cuda.is_available())):
-                        pred_token = None
-                        pred_label = None
-                        try:
-                            if tokenizer is not None and hasattr(tokenizer, "encode"):
-                                enc_h, enc_meta = tokenizer.encode(xb, modality="tabular")
-                                if enc_meta and "indices" in enc_meta and getattr(self, "index_to_vocab_head",
-                                                                                  None) is not None:
-                                    try:
-                                        rvq = tokenizer.rvq
-                                        indices = enc_meta["indices"]
-                                        G = rvq.groups
-                                        L = rvq.levels
-                                        group_embs = []
-                                        for g in range(G):
-                                            grp_sum = 0
-                                            for l in range(L):
-                                                idx = indices[g][l].to(rvq.codebooks.device).reshape(-1)
-                                                cb = rvq.codebooks[g, l]
-                                                chosen = cb[idx].view(1, -1)
-                                                grp_sum = grp_sum + chosen
-                                            group_embs.append(grp_sum)
-                                        quant = torch.cat(group_embs, dim=-1).to(self.device)
-                                        pooled = quant.mean(dim=0, keepdim=True) if quant.ndim == 2 else quant.mean(
-                                            dim=1, keepdim=True)
-                                        logits = self.index_to_vocab_head(pooled)
-                                        pred_token = int(logits.argmax(dim=-1).item())
-                                    except Exception:
-                                        pred_token = None
-                                else:
-                                    if isinstance(enc_h, torch.Tensor):
-                                        pooled = enc_h.mean(dim=1)  # (1, D)
-                                        logits = lm_head(pooled)
-                                        pred_token = int(logits.argmax(dim=-1).item())
-                            else:
-                                enc_inp = input_proj(xb).unsqueeze(1)
-                                if hasattr(self.model, "transformer") and hasattr(self.model.transformer,
-                                                                                  "run_encoder"):
-                                    enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None,
-                                                                                 return_dict=True)
-                                    enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                                    if isinstance(enc_h, torch.Tensor):
-                                        pooled = enc_h.mean(dim=1)
-                                        logits = lm_head(pooled)
-                                        pred_token = int(logits.argmax(dim=-1).item())
-                                else:
-                                    proj = input_proj(xb)
-                                    logits = lm_head(proj)
-                                    pred_token = int(logits.argmax(dim=-1).item())
-                        except Exception:
-                            try:
-                                proj = input_proj(xb)
-                                logits = lm_head(proj)
-                                pred_token = int(logits.argmax(dim=-1).item())
-                            except Exception:
-                                pred_token = None
-
-                        if pred_token is not None:
-                            pred_label = token_to_label.get(pred_token, None)
-                        samples.append({
-                            "input": xb.cpu().numpy().tolist(),
-                            "target_label": int(y_true),
-                            "pred_token": pred_token,
-                            "pred_label": int(pred_label) if pred_label is not None else None
-                        })
-            finally:
-                for p, r in zip(self.model.parameters(), saved_requires):
-                    p.requires_grad = r
-                if saved_mode:
-                    self.model.train()
-                else:
-                    self.model.eval()
-            try:
-                for s in samples:
-                    print("INPUT:", s["input"])
-                    print("TARGET_LABEL:", s["target_label"])
-                    print("PRED_TOKEN:", s["pred_token"], "PRED_LABEL:", s["pred_label"])
-                    print("----")
-            except Exception:
-                pass
-            return samples
-
-        loss_fn = torch.nn.CrossEntropyLoss(ignore_index=ignore_index)
-        total_steps = 0
-        for ep in range(1, self.epochs + 1):
-            if finetune_transformer:
-                self.model.train()
-            else:
-                self.model.eval()
-            input_proj.train()
-            lm_head.train()
-            if finetune_tokenizer and tokenizer is not None:
-                tokenizer.train()
-            if index_to_vocab_head is not None:
-                index_to_vocab_head.train()
-
-            epoch_loss = 0.0
-            epoch_batches = 0
-            optimizer.zero_grad()
-            eval_examples = []
-
-            for step, (xb, yb) in enumerate(train_loader):
-                xb = xb.to(self.device)
-                yb = yb.to(self.device)
-
-                try:
-                    label_tokens = torch.tensor([label_to_token[int(int(v))] for v in yb.cpu().numpy()],
-                                                dtype=torch.long, device=self.device)
-                except Exception:
-                    label_tokens = yb.long().to(self.device)  # fallback (not mapped)
-
-                enc_h = None
-                enc_meta = {}
-                try:
-                    if finetune_tokenizer and tokenizer is not None and hasattr(tokenizer, "encode"):
-                        enc_h, enc_meta = tokenizer.encode(xb, modality="tabular", structured_dropout_p=0.0)
-                    else:
-                        enc_inp = input_proj(xb).unsqueeze(1)  # (B, 1, D)
-                        if hasattr(self.model, "transformer") and hasattr(self.model.transformer, "run_encoder"):
-                            enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None, return_dict=True)
-                            enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                        else:
-                            enc_h = enc_inp  # direct projection
-                        enc_meta = {}
-                except Exception:
-                    try:
-                        enc_inp = input_proj(xb).unsqueeze(1)
-                        if hasattr(self.model, "transformer") and hasattr(self.model.transformer, "run_encoder"):
-                            enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None, return_dict=True)
-                            enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                        else:
-                            enc_h = enc_inp
-                        enc_meta = {}
-                    except Exception:
-                        enc_h = None
-                        enc_meta = {}
-
-                if isinstance(enc_h, torch.Tensor):
-                    pooled = enc_h.mean(dim=1)  # (B, D)
-                else:
-                    pooled = input_proj(xb)
-
-                logits = lm_head(pooled)  # (B, V)
-                loss_ce = loss_fn(logits, label_tokens)
-
-                vocab_head_loss = None
-                try:
-                    if enc_meta and isinstance(enc_meta, dict) and "indices" in enc_meta and enc_meta[
-                        "indices"] is not None:
-                        rvq = tokenizer.rvq
-                        indices = enc_meta["indices"]
-                        G, L = rvq.groups, rvq.levels
-                        cb_device = rvq.codebooks.device if hasattr(rvq, "codebooks") else self.device
-                        Bq, Tq = indices[0][0].shape
-                        # infer group_dim
-                        if hasattr(rvq, "group_dim"):
-                            group_dim = rvq.group_dim
-                        else:
-                            try:
-                                cb0 = rvq.codebooks[0, 0]
-                                group_dim = cb0.shape[-1]
-                            except Exception:
-                                group_dim = int(rvq.dim // G) if hasattr(rvq, "dim") else int(tok_embed_dim / G)
-                        group_embs = []
-                        for g in range(G):
-                            grp_sum = torch.zeros((Bq, Tq, int(group_dim)), device=cb_device, dtype=rvq.codebooks.dtype)
-                            for l in range(L):
-                                idx_flat = indices[g][l].to(cb_device).reshape(-1)
-                                cb = rvq.codebooks[g, l]  # (K, group_dim)
-                                chosen = cb[idx_flat].view(Bq, Tq, -1)
-                                grp_sum = grp_sum + chosen
-                            group_embs.append(grp_sum)
-                        quantized = torch.cat(group_embs, dim=-1)  # (B, Tq, C)
-                        quantized = quantized.to(self.device)
-
-                        quant_pooled = quantized.mean(dim=1)  # (B, C)
-                        head = getattr(self, "index_to_vocab_head", None)
-                        if head is not None:
-                            logits_idx = head(quant_pooled)  # (B, V)
-                            vocab_head_loss = F.cross_entropy(logits_idx, label_tokens, ignore_index=ignore_index)
-                except Exception:
-                    vocab_head_loss = None
-
-                tok_align_loss = 0.0
-                try:
-                    if enc_h is not None:
-                        proj = tokenizer_to_decoder_proj(enc_h) if hasattr(self, "tokenizer") and getattr(
-                            self.tokenizer, "text_proj", None) is not None else tokenizer_to_decoder_proj(enc_h)
-                        proj_pooled = proj.mean(dim=1)
-                        tok_align_loss = F.mse_loss(proj_pooled, pooled)
-                except Exception:
-                    tok_align_loss = 0.0
-
-                total_loss = loss_ce + tok_align_weight * tok_align_loss
-                if vocab_head_loss is not None:
-                    total_loss = total_loss + idx_head_weight * vocab_head_loss
-
-                scaler.scale(total_loss / max(1, getattr(self, "grad_accum", 1))).backward()
-                epoch_loss += float(loss_ce.item())
-                epoch_batches += 1
-
-                if (step + 1) % max(1, getattr(self, "grad_accum", 1)) == 0:
-                    scaler.unscale_(optimizer)
-                    try:
-                        all_opt_params = []
-                        for g in optimizer.param_groups:
-                            all_opt_params += [p for p in g["params"] if p is not None]
-                        if all_opt_params:
-                            clip_grad_norm_(all_opt_params, max_norm=run_tr_cfg.get("max_grad_norm", 1.0))
-                    except Exception:
-                        pass
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad()
-
-                completed_batches += 1
-                total_steps += 1
-                try:
-                    frac = float(completed_batches) / float(total_batches_all_epochs)
-                    print(f"__GUI_PROGRESS__:{frac}", flush=True)
-                except Exception:
-                    pass
-
-                if getattr(self, "detailed_eval_jsonl", False) and len(eval_examples) < 20:
-                    try:
-                        preds = logits.argmax(dim=-1).cpu().tolist()
-                        eval_examples.append({"pred": preds, "label": label_tokens.cpu().tolist()})
-                    except Exception:
-                        pass
-
-            avg_train_loss = epoch_loss / max(1, epoch_batches)
-
-            saved_requires = [p.requires_grad for p in self.model.parameters()]
-            for p in self.model.parameters(): p.requires_grad = False
-            self.model.eval()
-            input_proj.eval()
-            lm_head.eval()
-            if index_to_vocab_head is not None:
-                index_to_vocab_head.eval()
-            val_loss = 0.0
-            val_correct = 0
-            val_total = 0
-            val_examples = []
-            with torch.no_grad():
-                for xb_val, yb_val in val_loader:
-                    xb_val = xb_val.to(self.device)
-                    yb_val = yb_val.to(self.device)
-                    try:
-                        label_tokens = torch.tensor([label_to_token[int(int(v))] for v in yb_val.cpu().numpy()],
-                                                    dtype=torch.long, device=self.device)
-                    except Exception:
-                        label_tokens = yb_val.long().to(self.device)
-
-                    enc_h = None
-                    try:
-                        if tokenizer is not None and hasattr(tokenizer, "encode"):
-                            enc_h, enc_meta = tokenizer.encode(xb_val, modality="tabular")
-                        else:
-                            enc_inp = input_proj(xb_val).unsqueeze(1)
-                            if hasattr(self.model, "transformer") and hasattr(self.model.transformer, "run_encoder"):
-                                enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None,
-                                                                             return_dict=True)
-                                enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                            else:
-                                enc_h = enc_inp
-                    except Exception:
-                        try:
-                            enc_inp = input_proj(xb_val).unsqueeze(1)
-                            if hasattr(self.model, "transformer") and hasattr(self.model.transformer, "run_encoder"):
-                                enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None,
-                                                                             return_dict=True)
-                                enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                            else:
-                                enc_h = enc_inp
-                        except Exception:
-                            enc_h = None
-
-                    if isinstance(enc_h, torch.Tensor):
-                        pooled = enc_h.mean(dim=1)
-                    else:
-                        pooled = input_proj(xb_val)
-
-                    logits = lm_head(pooled)
-                    vloss = float(loss_fn(logits, label_tokens).item())
-                    val_loss += vloss
-                    preds = logits.argmax(dim=-1)
-                    val_correct += int((preds == label_tokens).sum().item())
-                    val_total += label_tokens.size(0)
-
-                    if getattr(self, "detailed_eval_jsonl", False) and len(val_examples) < 20:
-                        try:
-                            val_examples.append({"pred": preds.cpu().tolist(), "label": label_tokens.cpu().tolist()})
-                        except Exception:
-                            pass
-
-            for p, v in zip(self.model.parameters(), saved_requires):
-                p.requires_grad = v
-
-            val_acc = val_correct / val_total if val_total > 0 else 0.0
-            avg_val_loss = val_loss / max(1, len(val_loader))
-
-            try:
-                scheduler.step(val_acc)
-            except Exception:
-                pass
-
-            if val_acc > best_metric:
-                best_metric = val_acc
-                try:
-                    best_path = os.path.join(self.ckpt_dir, f"best_tabular_ep{ep}.pt")
-                    save_dict = {
-                        "model_state": self.model.state_dict(),
-                        "input_proj": input_proj.state_dict(),
-                        "lm_head": lm_head.state_dict(),
-                        "optimizer": optimizer.state_dict()
-                    }
-                    if getattr(self, "index_to_vocab_head", None) is not None:
-                        save_dict["index_to_vocab_head"] = self.index_to_vocab_head.state_dict()
-                    self._atomic_torch_save(save_dict, best_path)
-                except Exception:
-                    pass
-
-            try:
-                lr = optimizer.param_groups[0].get("lr", None)
-            except Exception:
-                lr = None
-            try:
-                opt_grad_params = []
-                for g in optimizer.param_groups:
-                    opt_grad_params += [p for p in g["params"] if hasattr(p, "grad") and p.grad is not None]
-                grad_norm = float(self._compute_grad_norm(opt_grad_params)) if opt_grad_params else None
-            except Exception:
-                grad_norm = None
-
-            metrics = {
-                "epoch": ep,
-                "train_loss": float(avg_train_loss),
-                "val_acc": float(val_acc),
-                "val_loss": float(avg_val_loss),
-                "lr": float(lr) if lr is not None else None,
-                "grad_norm": float(grad_norm) if grad_norm is not None else None,
-                "batch_size": int(self.batch_size),
-            }
-
-            print(
-                f"[Runner][Epoch {ep}/{self.epochs}] train_loss={avg_train_loss:.4f} val_acc={val_acc:.4f} lr={lr} grad_norm={grad_norm}")
-            try:
-                self._record_metrics(metrics, epoch=ep)
-            except Exception:
-                pass
-            try:
-                viz_payload = {
-                    "text": f"Ep {ep}: train_loss={avg_train_loss:.4f} val_acc={val_acc:.4f}",
-                    "epoch": ep,
-                    "train_loss": float(avg_train_loss),
-                    "val_acc": float(val_acc),
-                    "lr": lr
-                }
-                print("__VIZ_TEXT__:" + json.dumps(viz_payload, separators=(",", ":"), ensure_ascii=False), flush=True)
-            except Exception:
-                pass
-
-            if getattr(self, "detailed_eval_jsonl", False) and val_examples:
-                try:
-                    self.write_detailed_eval(val_examples)
-                except Exception:
-                    pass
-
-            if ep % getattr(self, "save_freq", 1) == 0 or ep == self.epochs:
-                try:
-                    cp_path = os.path.join(self.ckpt_dir, f"epoch_{ep}_tabular.pt")
-                    save_dict = {
-                        "model_state": self.model.state_dict(),
-                        "input_proj": input_proj.state_dict(),
-                        "lm_head": lm_head.state_dict(),
-                        "optimizer": optimizer.state_dict()
-                    }
-                    if getattr(self, "index_to_vocab_head", None) is not None:
-                        save_dict["index_to_vocab_head"] = self.index_to_vocab_head.state_dict()
-                    self._atomic_torch_save(save_dict, cp_path)
-                except Exception:
-                    pass
-
-            try:
-                samples = _show_random_samples_tabular(n=5, prefer_val=True)
-                try:
-                    self._safe_emit_samples(samples)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        try:
-            self.model.eval()
-            input_proj.eval()
-            lm_head.eval()
-            correct = 0
-            total = 0
-            with torch.no_grad():
-                for xb_test, yb_test in test_loader:
-                    xb_test = xb_test.to(self.device)
-                    yb_test = yb_test.to(self.device)
-                    try:
-                        label_tokens = torch.tensor([label_to_token[int(int(v))] for v in yb_test.cpu().numpy()],
-                                                    dtype=torch.long, device=self.device)
-                    except Exception:
-                        label_tokens = yb_test.long().to(self.device)
-
-                    # encoder
-                    enc_h = None
-                    try:
-                        if tokenizer is not None and hasattr(tokenizer, "encode"):
-                            enc_h, _ = tokenizer.encode(xb_test, modality="tabular")
-                        else:
-                            enc_inp = input_proj(xb_test).unsqueeze(1)
-                            if hasattr(self.model, "transformer") and hasattr(self.model.transformer, "run_encoder"):
-                                enc_out = self.model.transformer.run_encoder(enc_inp, attention_mask=None,
-                                                                             return_dict=True)
-                                enc_h = enc_out.get("last_hidden_state", enc_out.get("hidden_states", None))
-                            else:
-                                enc_h = enc_inp
-                    except Exception:
-                        enc_inp = input_proj(xb_test)
-                        enc_h = enc_inp if enc_inp.ndim == 2 else enc_inp.unsqueeze(1)
-
-                    pooled = enc_h.mean(dim=1) if isinstance(enc_h, torch.Tensor) else input_proj(xb_test)
-                    logits = lm_head(pooled)
-                    preds = logits.argmax(dim=-1)
-                    correct += int((preds == label_tokens).sum().item())
-                    total += label_tokens.size(0)
-            test_acc = correct / total if total > 0 else 0.0
-            print("[Runner] Final test accuracy (token-level): {:.4f}".format(test_acc))
-        except Exception:
-            print("[Runner][WARN] Final test evaluation failed.", flush=True)
-
-        return
 
 def supervised_training_stage(
         X,
@@ -8442,7 +6927,7 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
     os.makedirs(log_dir, exist_ok=True)
 
     runner_tmp_dir = tempfile.mkdtemp(prefix="magic_viz_")
-    viz_script_path = os.path.join(runner_tmp_dir, "vis_log_sparkle_eventdriven_fixed.py")
+    viz_script_path = os.path.join(runner_tmp_dir, "vis_log_sparkle.py")
     try:
         write_viz_script(viz_script_path)
     except Exception as e:
@@ -8459,66 +6944,52 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
         args=(log_dir, viz_script_path, run_cfg, processed_files, viz_processes, clip_paths, stop_watcher, start_time),
     )
     watcher_thread.start()
-    print("[Runner] Log watcher started after model + tracer init.")
-
-    X = None; y = None; is_tabular = False
+    print("[Runner] Log watcher started.")
     ds_info = run_cfg.get("dataset", {"type": "none"})
+    X, y, ds_err = None, None, None
     try:
-        X, y, is_tabular, ds_err = load_any_dataset_as_tabular(ds_info)
+        X, y, ds_err = load_text_pairs(ds_info)
         if ds_err:
-            if any(k in str(ds_err) for k in ("no 'train' split", "no usable numeric/text columns", "no dataset specified")):
-                print(f"[Runner][WARN] {ds_err} -- skipping supervised training.")
-                X = None; y = None; is_tabular = False
-            else:
-                print("[Runner][ERROR] Dataset loading failure:", ds_err)
-                stop_watcher.set(); watcher_thread.join(timeout=2.0)
-                try:
-                    restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
-                except Exception:
-                    pass
-                return 1
+            print("[Runner][ERROR] Dataset loading failure:", ds_err)
+            stop_watcher.set(); watcher_thread.join(timeout=2.0)
+            try:
+                restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
+            except Exception:
+                pass
+            return 1
         else:
-            if is_tabular and X is not None and y is not None:
-                try:
-                    print(f"[Runner] Loaded tabular dataset: X.shape={getattr(X, 'shape', None)} y.shape={getattr(y, 'shape', None)}")
-                except Exception:
-                    print("[Runner] Loaded tabular dataset.")
-            else:
-                print("[Runner] Dataset loaded but not supervised-compatible; skipping supervised stage.")
+            print(f"[Runner] Loaded text dataset: {len(X)} samples")
     except Exception as e:
         print("[Runner][ERROR] Dataset loading failure:", e)
-        stop_watcher.set(), watcher_thread.join(timeout=2.0)
+        stop_watcher.set(); watcher_thread.join(timeout=2.0)
         try:
             restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
         except Exception:
             pass
         return 1
-
+    val_X, val_y = None, None
+    vds_info = run_cfg.get("validation_dataset", {"type": "none"})
+    try:
+        if vds_info and vds_info.get("type", "none") != "none":
+            val_X, val_y, val_err = load_text_pairs(vds_info)
+            if val_err:
+                print(f"[Runner][WARN] Validation dataset load issue: {val_err} -- falling back to random val split.")
+                val_X, val_y = None, None
+            else:
+                print(f"[Runner] Loaded external validation dataset: {len(val_X)} samples")
+    except Exception as e:
+        print("[Runner][WARN] Failed to load validation dataset:", e)
+        val_X, val_y = None, None
     try:
         mm = __import__("modeling_magic")
     except Exception as e:
         print("[Runner][ERROR] Failed to import modeling_magic: ", e)
-        stop_watcher.set(), watcher_thread.join(timeout=2.0)
+        stop_watcher.set(); watcher_thread.join(timeout=2.0)
         try:
             restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
         except Exception:
             pass
         raise
-
-    val_X, val_y, val_is_tabular, val_err = None, None, False, None
-    vds_info = run_cfg.get("validation_dataset", {"type": "none"})
-    try:
-        if vds_info and vds_info.get("type", "none") != "none":
-            val_X, val_y, val_is_tabular, val_err = load_any_dataset_as_tabular(vds_info)
-            if val_err:
-                print(f"[Runner][WARN] Validation dataset load issue: {val_err} -- falling back to random val split.")
-                val_X, val_y = None, None
-            else:
-                print("[Runner] Loaded external validation dataset for evaluation.")
-    except Exception as e:
-        print("[Runner][WARN] Failed to load validation dataset:", e)
-        val_X, val_y = None, None
-
     MAGIC_cls = getattr(mm, "MAGIC", None)
     apply_magic_config_fn = getattr(mm, "apply_magic_config", None)
     MagicModelTracer = getattr(mm, "MagicModelTracer", None)
@@ -8526,7 +6997,6 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
         stop_watcher.set(), watcher_thread.join(timeout=2.0)
         restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
         raise RuntimeError("modeling_magic.MAGIC class not found — this runner requires it.")
-
     model_cfg = getattr(mc, "model", {}) or {}
     if "num_encoder_layers" in model_cfg or "num_decoder_layers" in model_cfg:
         num_encoder_layers = int(model_cfg.get("num_encoder_layers", 1))
@@ -8535,34 +7005,24 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
         num_layers = int(model_cfg.get("num_layers", 4))
         num_encoder_layers = max(1, num_layers // 2)
         num_decoder_layers = max(1, num_layers - num_encoder_layers)
-
     d_model_cfg = int(model_cfg.get("d_model", 512))
     vocab_size_raw = model_cfg.get("vocab_size", None)
     num_virtual_tokens = int(model_cfg.get("num_virtual_tokens", 0))
-
     kwargs = {
         "num_encoder_layers": num_encoder_layers,
         "num_decoder_layers": num_decoder_layers,
         "num_virtual_tokens": num_virtual_tokens,
     }
-
     vs_int = parse_vocab_size(vocab_size_raw)
     if vs_int is not None:
         kwargs["vocab_size"] = vs_int
-
     try:
-        import torch
         device = torch.device(run_cfg.get("training", {}).get("device", getattr(mc, "inference", {}).get("device", "cpu")))
         if str(device).startswith("cuda") and not torch.cuda.is_available():
             print("[Runner][WARN] CUDA requested but not available. Falling back to CPU.")
             device = torch.device("cpu")
     except Exception:
-        try:
-            import torch
-            device = torch.device("cpu")
-        except Exception:
-            device = None
-
+        device = torch.device("cpu")
     print(f"[Runner] Instantiating MAGIC with kwargs: {kwargs}, device={device}, d_model={d_model_cfg}")
     try:
         try:
@@ -8570,19 +7030,17 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
         except TypeError:
             model = MAGIC_cls(**kwargs)
             try:
-                if device is not None:
-                    model.to(device)
+                model.to(device)
             except Exception:
                 pass
     except Exception as e:
         print("[Runner][ERROR] MAGIC instantiation failed:", e)
-        stop_watcher.set(), watcher_thread.join(timeout=2.0)
+        stop_watcher.set(); watcher_thread.join(timeout=2.0)
         try:
             restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
         except Exception:
             pass
         raise
-
     if apply_magic_config_fn is None:
         try:
             setattr(model, "magic_config", mc)
@@ -8593,13 +7051,12 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
             model = apply_magic_config_fn(mc, model)
         except Exception as e:
             print("[Runner][ERROR] apply_magic_config failed:", e)
-            stop_watcher.set(), watcher_thread.join(timeout=2.0)
+            stop_watcher.set(); watcher_thread.join(timeout=2.0)
             try:
                 restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
             except Exception:
                 pass
             raise
-
     if MagicModelTracer is not None:
         try:
             tracer_obj = MagicModelTracer(model=model, arch_map={}, artifacts_dir=os.path.join(log_dir, "magic_tracer_artifacts"))
@@ -8607,7 +7064,6 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
             print("[Runner] MagicModelTracer.test() completed.")
         except Exception as e:
             print("[Runner][WARN] MagicModelTracer.test() failed:", e)
-
     training_cfg = run_cfg.get("training", {}) or {}
     pretrained_kwargs = {
         "pretrained_ckpt_path": training_cfg.get("pretrained_ckpt_path", run_cfg.get("pretrained_ckpt_path")),
@@ -8619,17 +7075,16 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
         "pretrained_load_tokenizer": bool(training_cfg.get("pretrained_load_tokenizer", True)),
     }
     print(f"[Runner] Pretrained kwargs forwarded into trainer: { {k:v if k!='pretrained_ckpt_path' else ('<path set>' if v else None) for k,v in pretrained_kwargs.items()} }")
-
     try:
-        if is_tabular and X is not None and y is not None:
-            print("[Runner] Starting supervised training stage...")
+        if X is not None and y is not None:
+            print("[Runner] Starting training stage...")
             supervised_training_stage(
                 X, y, model, mc, run_cfg, log_dir, device,
                 val_X=val_X, val_y=val_y,
                 **pretrained_kwargs
             )
         else:
-            print("[Runner] No tabular labeled dataset available -> supervised stage skipped.")
+            print("[Runner] No text dataset available -> supervised stage skipped.")
     except Exception as e:
         print("[Runner][ERROR] Supervised training stage failed:", e)
         stop_watcher.set(), watcher_thread.join(timeout=2.0)
@@ -8642,42 +7097,10 @@ def runner_main(magic_cfg_path: str, run_cfg_path: str) -> int:
         print("[Runner] Waiting for visualizations to complete...")
         stop_watcher.set()
         watcher_thread.join(timeout=5.0)
-
-        for p_info in list(viz_processes):
-            p, src_log, clip = p_info
-            if p is None:
-                continue
-            try:
-                out, _ = p.communicate(timeout=30)
-                if out:
-                    print(f"[VIZ:{src_log}] {out}")
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-
-        if clip_paths:
-            try:
-                last_clip = None
-                for cp in reversed(clip_paths):
-                    abs_cp = os.path.abspath(cp)
-                    if os.path.exists(abs_cp) and os.path.getsize(abs_cp) > 0:
-                        last_clip = abs_cp
-                        break
-
-                if last_clip:
-                    print(f"__VIZ_READY__:{last_clip}", flush=True)
-                else:
-                    print("[Runner][WARN] No completed viz clips found to announce.", flush=True)
-            except Exception as e:
-                print(f"[Runner][WARN] Could not announce last clip: {e}", flush=True)
-
         try:
             restore_black_box_yaml(magic_cfg_path, original_black_box, mc)
         except Exception as e:
             print("[Runner][WARN] Unexpected error while attempting to restore black_box in YAML:", e)
-
     print("[Runner] Runner completed successfully.")
     return 0
 
